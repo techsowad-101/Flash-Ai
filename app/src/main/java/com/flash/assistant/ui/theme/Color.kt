@@ -2,36 +2,35 @@ package com.flash.assistant.ui.theme
 
 import androidx.compose.ui.graphics.Color
 
-// Neon Cyan Palette (Primary Brand)
-val NeonCyan = Color(0xFF00E5FF)
-val NeonCyanBright = Color(0xFF38EFFF)
-val NeonCyanDim = Color(0xFF00B4D8)
-val NeonCyanContainer = Color(0xFF00363D)
-val OnNeonCyanContainer = Color(0xFF99F6FF)
+// Liquid Glass Deep Dark Canvas
+val ObsidianBg = Color(0xFF05070E)
+val MidnightDepth = Color(0xFF090D1A)
+val DeepSlateSurface = Color(0xFF0E1324)
+val GlassTintDark = Color(0xFF151B30)
+val GlassElevatedDark = Color(0xFF1D243D)
 
-// Electric Purple Palette (Secondary Brand)
-val ElectricPurple = Color(0xFF9D4EDD)
-val ElectricPurpleBright = Color(0xFFC77DFF)
-val ElectricPurpleDeep = Color(0xFF7C4DFF)
-val PurpleContainer = Color(0xFF281145)
-val OnPurpleContainer = Color(0xFFEADBFF)
+// Soft Blue / Violet / Cyan Holographic Accents
+val HoloBlue = Color(0xFF5E9EFF)
+val HoloCyan = Color(0xFF56E0F5)
+val HoloViolet = Color(0xFF8C6EFF)
+val SoftIndigoContainer = Color(0xFF1B2342)
+val OnSoftIndigoContainer = Color(0xFFDCE6FF)
 
-// Cyber Mint Accent (Tertiary)
-val CyberMint = Color(0xFF00F5D4)
-val CyberMintContainer = Color(0xFF00382E)
+// Glass Borders & Highlights
+val GlassBorderTop = Color(0x38FFFFFF)
+val GlassBorderBottom = Color(0x0DFFFFFF)
+val GlassSurfaceFill = Color(0x14FFFFFF)
+val GlassSurfaceFillHigh = Color(0x20FFFFFF)
 
-// Pixel-inspired Deep Dark Surfaces
-val DarkBg = Color(0xFF080711)
-val DarkSurface = Color(0xFF0E0C1A)
-val DarkSurfaceVariant = Color(0xFF161226)
-val DarkSurfaceContainer = Color(0xFF1D1833)
-val DarkSurfaceContainerHigh = Color(0xFF251F40)
-val DarkOutline = Color(0xFF3B3454)
-val DarkOutlineVariant = Color(0xFF272238)
+// Status Colors (muted & refined)
+val StatusError = Color(0xFFFF6B7A)
+val StatusSuccess = Color(0xFF4ADE80)
+val StatusWarning = Color(0xFFFBBF24)
 
-// Light Theme Tonal Equivalents
-val LightBg = Color(0xFFF9F7FD)
-val LightSurface = Color(0xFFFFFFFF)
-val LightSurfaceVariant = Color(0xFFEBE6F5)
-val LightSurfaceContainer = Color(0xFFE3DCF2)
-val LightOutline = Color(0xFF7B7391)
+// Clean Light Theme Tokens
+val LightCanvas = Color(0xFFF4F6FB)
+val LightSurfacePure = Color(0xFFFFFFFF)
+val LightGlassFill = Color(0xCCFFFFFF)
+val LightGlassBorder = Color(0x240F172A)
+val LightTextPrimary = Color(0xFF0F172A)
+val LightTextSecondary = Color(0xFF475569)

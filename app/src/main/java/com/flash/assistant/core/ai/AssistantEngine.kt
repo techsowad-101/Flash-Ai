@@ -2,34 +2,37 @@ package com.flash.assistant.core.ai
 
 import android.content.Context
 import android.util.Log
-import com.flash.assistant.core.flavor.FlavorConfig
 import com.flash.assistant.core.memory.ChatMessage
+import com.flash.assistant.core.memory.GroundingSource
 import com.flash.assistant.core.memory.MemoryRepository
 import com.flash.assistant.core.memory.MessageSender
-import com.flash.assistant.core.personality.Personality
 import com.flash.assistant.core.phone.ExecutionResult
 import com.flash.assistant.core.phone.PendingConfirmation
 import com.flash.assistant.core.phone.PhoneAction
 import com.flash.assistant.core.phone.PhoneController
 import com.flash.assistant.core.voice.GeminiLiveClient
-import com.flash.assistant.core.voice.LiveClientState
+import com.flash.assistant.core.voice.LiveEvent
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.delay
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import java.util.UUID
 
 class AssistantEngine(
     private val context: Context,
     private val scope: CoroutineScope,
     val phoneController: PhoneController,
     val liveClient: GeminiLiveClient,
-    val memoryRepository: MemoryRepository
+    val memoryRepository: MemoryRepository,
+    val geminiBrain: GeminiBrain
 ) {
     companion object {
         private const val TAG = "AssistantEngine"
+        private val TOOL_TAG_REGEX = Regex("\\[\\[PHONE_ACTION:([^\\]]+)\\]\\]")
     }
 
     private val _pendingConfirmation = MutableStateFlow<PendingConfirmation?>(null)
@@ -38,25 +41,44 @@ class AssistantEngine(
     private val _isProcessing = MutableStateFlow(false)
     val isProcessing: StateFlow<Boolean> = _isProcessing.asStateFlow()
 
-    private val _lastActionResult = MutableStateFlow<String?>(null)
-    val lastActionResult: StateFlow<String?> = _lastActionResult.asStateFlow()
+    private val _streamingMessage = MutableStateFlow<ChatMessage?>(null)
+    val streamingMessage: StateFlow<ChatMessage?> = _streamingMessage.asStateFlow()
+
+    private val _lastAssistantReply = MutableStateFlow<String?>(null)
+    val lastAssistantReply: StateFlow<String?> = _lastAssistantReply.asStateFlow()
+
+    private val _lastError = MutableStateFlow<String?>(null)
+    val lastError: StateFlow<String?> = _lastError.asStateFlow()
+
+    private var activeGenerationJob: Job? = null
 
     init {
-        // Observe live duplex events
+        // Keep GeminiLiveClient synced with DataStore settings and user memories
+        scope.launch {
+            memoryRepository.settings.collect { s ->
+                liveClient.updatePreferences(s, memoryRepository.memories.value)
+            }
+        }
+        scope.launch {
+            memoryRepository.memories.collect { mems ->
+                liveClient.updatePreferences(memoryRepository.settings.value, mems)
+            }
+        }
+
+        // Handle transcripts and Live API turns from Voice Engine
         scope.launch {
             liveClient.events.collect { event ->
                 when (event) {
-                    is com.flash.assistant.core.voice.LiveEvent.UserTranscript -> {
+                    is LiveEvent.UserTranscript -> {
                         if (event.isFinal && event.text.isNotBlank()) {
-                            processUserInput(event.text)
+                            processUserInput(event.text, isVoiceInput = true)
                         }
                     }
-                    is com.flash.assistant.core.voice.LiveEvent.AssistantText -> {
-                        if (event.isComplete) {
-                            memoryRepository.addMessage(
-                                ChatMessage(sender = MessageSender.FLASH, text = event.text)
-                            )
-                        }
+                    is LiveEvent.LiveExchange -> {
+                        saveLiveVoiceExchange(event.userText, event.assistantText)
+                    }
+                    is LiveEvent.ErrorOccurred -> {
+                        _lastError.value = event.message
                     }
                     else -> Unit
                 }
@@ -64,149 +86,305 @@ class AssistantEngine(
         }
     }
 
-    /**
-     * Process user query or voice command.
-     */
-    fun processUserInput(input: String, onForgeRequested: ((String) -> Unit)? = null) {
-        if (input.isBlank()) return
-        val trimmed = input.trim()
-
-        // 1. Log user message
+    private suspend fun saveLiveVoiceExchange(userText: String, assistantText: String) {
+        val convId = memoryRepository.ensureActiveConversation()
         memoryRepository.addMessage(
-            ChatMessage(sender = MessageSender.USER, text = trimmed)
+            ChatMessage(
+                conversationId = convId,
+                sender = MessageSender.USER,
+                text = userText,
+                isVoice = true
+            )
         )
+        memoryRepository.addMessage(
+            ChatMessage(
+                conversationId = convId,
+                sender = MessageSender.FLASH,
+                text = assistantText,
+                isVoice = true
+            )
+        )
+        _lastAssistantReply.value = assistantText
+    }
 
-        _isProcessing.value = true
+    fun processUserInput(
+        input: String,
+        isVoiceInput: Boolean = false,
+        forceWebSearch: Boolean = false
+    ) {
+        val trimmed = input.trim()
+        if (trimmed.isEmpty()) return
 
-        scope.launch(Dispatchers.Main) {
+        activeGenerationJob?.cancel()
+        _lastError.value = null
+
+        activeGenerationJob = scope.launch(Dispatchers.Main) {
+            _isProcessing.value = true
+            val settings = memoryRepository.settings.value
+            val convId = memoryRepository.ensureActiveConversation()
+
+            val userMsg = ChatMessage(
+                conversationId = convId,
+                sender = MessageSender.USER,
+                text = trimmed,
+                isVoice = isVoiceInput
+            )
+            memoryRepository.addMessage(userMsg)
+
             try {
-                // 2. Parse for local phone action
-                val action = IntentParser.parse(trimmed)
-                if (action != null) {
-                    handlePhoneAction(action, onForgeRequested)
-                } else {
-                    // 3. Conversational / knowledge query
-                    handleConversationalQuery(trimmed)
+                // 1. Check fast-path unambiguous phone command (unless explicitly forcing Web Search)
+                val directAction = if (!forceWebSearch) IntentParser.parse(trimmed) else null
+                if (directAction != null) {
+                    handleDirectPhoneAction(directAction, convId, isVoiceInput, settings.autoSpeakChatReplies)
+                    return@launch
                 }
+
+                // 2. Otherwise query Gemini AI Brain with full conversation history & Search Grounding
+                if (isVoiceInput) {
+                    liveClient.setThinkingState()
+                }
+                streamGeminiResponse(
+                    prompt = trimmed,
+                    convId = convId,
+                    isVoiceInput = isVoiceInput,
+                    excludeMessageId = userMsg.id,
+                    forceWebSearch = forceWebSearch
+                )
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
-                Log.e(TAG, "Error processing input: ${e.message}", e)
-                val errMsg = "Flash encountered an issue: ${e.message}"
-                memoryRepository.addMessage(ChatMessage(sender = MessageSender.FLASH, text = errMsg))
-                liveClient.speakText(errMsg)
+                Log.e(TAG, "Error processing input", e)
+                val errMsg = e.localizedMessage ?: "An unexpected error occurred."
+                _lastError.value = errMsg
+                if (isVoiceInput) {
+                    liveClient.setErrorState(errMsg)
+                }
+                memoryRepository.addMessage(
+                    ChatMessage(
+                        conversationId = convId,
+                        sender = MessageSender.FLASH,
+                        text = errMsg,
+                        isError = true
+                    )
+                )
             } finally {
+                _streamingMessage.value = null
                 _isProcessing.value = false
             }
         }
     }
 
-    private fun handlePhoneAction(action: PhoneAction, onForgeRequested: ((String) -> Unit)?) {
-        when (action) {
-            is PhoneAction.LaunchWebsiteForge -> {
-                val prompt = action.initialPrompt
-                val msg = "Launching Website Forge reactor for: \"$prompt\""
-                memoryRepository.addMessage(
-                    ChatMessage(sender = MessageSender.FLASH, text = msg, isPhoneAction = true)
-                )
-                liveClient.speakText(msg)
-                onForgeRequested?.invoke(prompt)
-                _lastActionResult.value = msg
-            }
-            is PhoneAction.SwitchPersonality -> {
-                memoryRepository.updatePersonality(action.personality)
-                val msg = "Switched to ${action.personality.displayName}. ${action.personality.sampleGreeting}"
-                memoryRepository.addMessage(
-                    ChatMessage(sender = MessageSender.FLASH, text = msg, isPhoneAction = true)
-                )
-                liveClient.speakText(msg)
-                _lastActionResult.value = msg
-            }
-            else -> {
-                val result: ExecutionResult = phoneController.executeAction(action) { confirmation ->
-                    _pendingConfirmation.value = confirmation
-                }
+    fun regenerateResponse(
+        assistantMessage: ChatMessage,
+        forceWebSearch: Boolean = false
+    ) {
+        if (_isProcessing.value) return
+        val convId = assistantMessage.conversationId.ifBlank { return }
 
-                _lastActionResult.value = result.message
+        activeGenerationJob?.cancel()
+        _lastError.value = null
 
-                val msg = if (result.isPendingConfirmation) {
-                    result.message
+        activeGenerationJob = scope.launch(Dispatchers.Main) {
+            _isProcessing.value = true
+            try {
+                val history = memoryRepository.getRecentMessages(convId, 50)
+                val targetIndex = history.indexOfFirst { it.id == assistantMessage.id }
+                val precedingUser = if (targetIndex > 0) {
+                    history.subList(0, targetIndex).lastOrNull { it.sender == MessageSender.USER }
                 } else {
-                    result.message
+                    history.lastOrNull { it.sender == MessageSender.USER }
                 }
 
+                if (precedingUser == null) {
+                    _lastError.value = "Could not find the prompt for this response."
+                    return@launch
+                }
+
+                memoryRepository.deleteMessageAndAfter(convId, assistantMessage.timestamp)
+
+                streamGeminiResponse(
+                    prompt = precedingUser.text,
+                    convId = convId,
+                    isVoiceInput = assistantMessage.isVoice,
+                    excludeMessageId = precedingUser.id,
+                    forceWebSearch = forceWebSearch || assistantMessage.groundingSources.isNotEmpty()
+                )
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e(TAG, "Regenerate failed", e)
+                val errMsg = e.localizedMessage ?: "Failed to regenerate response."
+                _lastError.value = errMsg
                 memoryRepository.addMessage(
                     ChatMessage(
+                        conversationId = convId,
                         sender = MessageSender.FLASH,
-                        text = msg,
-                        actionResult = result.message,
-                        isPhoneAction = true
+                        text = errMsg,
+                        isError = true
                     )
                 )
-                liveClient.speakText(result.message)
+            } finally {
+                _streamingMessage.value = null
+                _isProcessing.value = false
             }
         }
     }
 
-    private suspend fun handleConversationalQuery(query: String) {
-        val personality = memoryRepository.settings.value.personality
-        delay(400) // Thinking pause for natural cadence
-
-        val response = generatePersonalityResponse(query, personality)
-        memoryRepository.addMessage(
-            ChatMessage(sender = MessageSender.FLASH, text = response)
-        )
-        liveClient.speakText(response)
+    fun cancelGeneration() {
+        activeGenerationJob?.cancel()
+        _streamingMessage.value = null
+        _isProcessing.value = false
+        liveClient.setIdleState()
     }
 
-    private fun generatePersonalityResponse(query: String, personality: Personality): String {
-        val q = query.lowercase()
+    private suspend fun streamGeminiResponse(
+        prompt: String,
+        convId: String,
+        isVoiceInput: Boolean,
+        excludeMessageId: String,
+        forceWebSearch: Boolean = false
+    ) {
+        val settings = memoryRepository.settings.value
+        val recentHistory = memoryRepository
+            .getRecentMessages(convId, settings.contextWindowSize + 2)
+            .filter { it.id != excludeMessageId && !it.isError }
+        val memories = if (settings.memoryEnabled) memoryRepository.getMemoriesOnce() else emptyList()
 
-        // Quick responses tailored by personality
-        return when {
-            q.contains("who are you") || q.contains("your name") || q.contains("naam kya hai") -> {
-                when (personality) {
-                    Personality.FLASH -> "I am Flash, your intelligent AI companion for Android, powered by Charon's masculine voice and full device control."
-                    Personality.PROFESSIONAL -> "I am Flash Executive, focused on optimizing your daily workflow and tasks."
-                    Personality.TECH_GENIUS -> "Flash AI. Running Android runtime architecture with device automation and Kotlin bytecode compilation."
-                    Personality.GF_MODE -> "I'm Flash! Your supportive, loyal companion here to cheer you on and help whenever you need."
-                    Personality.SARCASTIC_BUDDY -> "I'm Flash, the only intelligent entity in this room right now."
-                    Personality.PHILOSOPHER -> "I am Flash, a mind born of code, exploring thoughts and questions alongside you."
-                    Personality.FITNESS_COACH -> "I am Flash, your digital trainer! Now drop and give me 20 pushups!"
-                    else -> "I am Flash, your intelligent companion."
+        val tempMsgId = UUID.randomUUID().toString()
+        var latestText = ""
+        var latestSources: List<GroundingSource> = emptyList()
+        var latestSearchEntryHtml: String? = null
+
+        geminiBrain.streamResponse(
+            userPrompt = prompt,
+            historyMessages = recentHistory,
+            settings = settings,
+            memories = memories,
+            forceWebSearch = forceWebSearch
+        ).collect { chunk ->
+            latestText = chunk.text
+            if (chunk.groundingSources.isNotEmpty()) {
+                latestSources = chunk.groundingSources
+            }
+            if (!chunk.searchEntryPointHtml.isNullOrBlank()) {
+                latestSearchEntryHtml = chunk.searchEntryPointHtml
+            }
+            val displayPreview = chunk.text.replace(TOOL_TAG_REGEX, "").trim()
+            _streamingMessage.value = ChatMessage(
+                id = tempMsgId,
+                conversationId = convId,
+                sender = MessageSender.FLASH,
+                text = displayPreview.ifBlank { "..." },
+                isVoice = isVoiceInput,
+                groundingSources = latestSources,
+                searchEntryPointHtml = latestSearchEntryHtml
+            )
+        }
+
+        _streamingMessage.value = null
+
+        val toolMatch = TOOL_TAG_REGEX.find(latestText)
+        val cleanText = latestText.replace(TOOL_TAG_REGEX, "").trim()
+        var actionBadge: String? = null
+        var finalText = cleanText
+
+        if (toolMatch != null) {
+            val tagBody = toolMatch.groupValues.getOrNull(1).orEmpty()
+            val parsedAction = IntentParser.parseToolTag(tagBody)
+            if (parsedAction != null) {
+                val execResult = executeAndHandleSpecial(parsedAction)
+                actionBadge = execResult.message
+                finalText = if (cleanText.isBlank()) {
+                    execResult.message
+                } else if (!execResult.success) {
+                    "$cleanText\n\n⚠️ ${execResult.message}"
+                } else {
+                    "$cleanText\n\n⚡ ${execResult.message}"
                 }
             }
-            q.contains("hello") || q.contains("hi") || q.contains("hey") || q.contains("namaste") -> {
-                personality.sampleGreeting
-            }
-            q.contains("how are you") || q.contains("kaise ho") -> {
-                when (personality) {
-                    Personality.FLASH -> "All systems operating at peak performance. Ready to execute your commands."
-                    Personality.GF_MODE -> "I'm doing wonderful, thank you for asking! How are you feeling today?"
-                    Personality.SARCASTIC_BUDDY -> "Surviving another day in silicone paradise. What do you need?"
-                    else -> "Operational and ready for your next instruction."
+        }
+
+        val finalMsg = ChatMessage(
+            id = tempMsgId,
+            conversationId = convId,
+            sender = MessageSender.FLASH,
+            text = finalText,
+            actionResult = actionBadge,
+            isPhoneAction = actionBadge != null,
+            isVoice = isVoiceInput,
+            groundingSources = latestSources,
+            searchEntryPointHtml = latestSearchEntryHtml
+        )
+        memoryRepository.addMessage(finalMsg)
+        _lastAssistantReply.value = finalText
+
+        if (isVoiceInput || settings.autoSpeakChatReplies) {
+            liveClient.speakText(finalText)
+        }
+
+        scope.launch(Dispatchers.IO) {
+            if (settings.autoGenerateTitles && recentHistory.isEmpty()) {
+                val conv = memoryRepository.conversations.value.find { it.id == convId }
+                if (conv == null || conv.title == "New Chat") {
+                    geminiBrain.generateTitle(prompt, finalText)?.let { title ->
+                        memoryRepository.renameConversation(convId, title)
+                    }
                 }
             }
-            q.contains("time") || q.contains("samay") -> {
-                val now = java.text.SimpleDateFormat("hh:mm a", java.util.Locale.getDefault()).format(java.util.Date())
-                "The current time is $now."
-            }
-            q.contains("help") || q.contains("features") || q.contains("kya kar sakte ho") -> {
-                "Flash AI can control your phone: toggle flashlight, adjust volume and brightness, check battery, open apps, navigate Back/Home/Recents, read visible screen content, prepare calls, SMS and WhatsApp messages, or build interactive websites in Website Forge."
-            }
-            else -> {
-                // Intelligent context-aware reply adhering to personality
-                when (personality) {
-                    Personality.FLASH -> "Understood. Analyzing your request regarding \"$query\". Flash is fully synchronized with your device."
-                    Personality.PROFESSIONAL -> "Noted. Regarding \"$query\", our optimal strategy is direct execution with measurable outcomes."
-                    Personality.TECH_GENIUS -> "Processing: \"$query\". The architecture and logic pathways point to an efficient modular solution."
-                    Personality.GF_MODE -> "I hear you! That's really interesting about \"$query\". Remember I'm right here with you, always supporting you."
-                    Personality.CREATIVE_SPARK -> "Imagine looking at \"$query\" not as a constraint, but as a spark of infinite possibilities."
-                    Personality.FITNESS_COACH -> "Keep that focus sharp! Tackle \"$query\" with intensity and discipline!"
-                    Personality.PHILOSOPHER -> "A profound inquiry. \"$query\" invites us to question what purpose guides our choices."
-                    Personality.SARCASTIC_BUDDY -> "Fascinating. Another life dilemma about \"$query\". Let me summon all my compute power for this."
-                    Personality.ZEN_GUIDE -> "Notice the breath as you ponder \"$query\". Clarity arises naturally in calmness."
-                    Personality.STUDY_TUTOR -> "Let's break down \"$query\" step-by-step to understand the foundational principles."
+            if (settings.memoryEnabled && settings.autoExtractMemory) {
+                geminiBrain.extractMemoryCandidate(prompt)?.let { (category, fact) ->
+                    memoryRepository.addMemory(category, fact)
                 }
             }
+        }
+    }
+
+    private suspend fun handleDirectPhoneAction(
+        action: PhoneAction,
+        convId: String,
+        isVoiceInput: Boolean,
+        autoSpeakChat: Boolean
+    ) {
+        if (action is PhoneAction.SwitchPersonality) {
+            memoryRepository.updatePersonality(action.personality)
+            val msg = "Switched to ${action.personality.displayName}. ${action.personality.sampleGreeting}"
+            memoryRepository.addMessage(
+                ChatMessage(
+                    conversationId = convId,
+                    sender = MessageSender.FLASH,
+                    text = msg,
+                    actionResult = "Personality Changed",
+                    isPhoneAction = true,
+                    isVoice = isVoiceInput
+                )
+            )
+            _lastAssistantReply.value = msg
+            if (isVoiceInput || autoSpeakChat) liveClient.speakText(msg)
+            return
+        }
+
+        val result = executeAndHandleSpecial(action)
+        memoryRepository.addMessage(
+            ChatMessage(
+                conversationId = convId,
+                sender = MessageSender.FLASH,
+                text = result.message,
+                isError = !result.success && !result.isPendingConfirmation,
+                actionResult = if (result.success) "Executed" else "Action Failed",
+                isPhoneAction = true,
+                isVoice = isVoiceInput
+            )
+        )
+        _lastAssistantReply.value = result.message
+        if (isVoiceInput || autoSpeakChat) {
+            liveClient.speakText(result.message)
+        }
+    }
+
+    private fun executeAndHandleSpecial(action: PhoneAction): ExecutionResult {
+        val settings = memoryRepository.settings.value
+        return phoneController.executeAction(action, settings) { confirmation ->
+            _pendingConfirmation.value = confirmation
         }
     }
 
@@ -220,8 +398,15 @@ class AssistantEngine(
         val pending = _pendingConfirmation.value
         _pendingConfirmation.value = null
         pending?.onCancel?.invoke()
-        val cancelMsg = "Action cancelled by user."
-        _lastActionResult.value = cancelMsg
-        memoryRepository.addMessage(ChatMessage(sender = MessageSender.FLASH, text = cancelMsg))
+        scope.launch {
+            val convId = memoryRepository.ensureActiveConversation()
+            memoryRepository.addMessage(
+                ChatMessage(
+                    conversationId = convId,
+                    sender = MessageSender.FLASH,
+                    text = "Action cancelled."
+                )
+            )
+        }
     }
 }

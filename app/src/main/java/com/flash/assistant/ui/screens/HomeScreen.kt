@@ -1,12 +1,18 @@
 package com.flash.assistant.ui.screens
 
-import androidx.compose.foundation.background
-import androidx.compose.foundation.border
+import android.Manifest
+import android.content.Intent
+import android.net.Uri
+import android.provider.Settings
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -15,30 +21,26 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.lazy.LazyRow
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Send
-import androidx.compose.material.icons.filled.BatteryChargingFull
-import androidx.compose.material.icons.filled.Code
-import androidx.compose.material.icons.filled.FlashlightOn
+import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.Mic
-import androidx.compose.material.icons.filled.MicOff
-import androidx.compose.material.icons.filled.PhoneAndroid
-import androidx.compose.material.icons.filled.Visibility
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
+import androidx.compose.material.icons.filled.Stop
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextField
+import androidx.compose.material3.TextFieldDefaults
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -46,397 +48,354 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.shadow
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.flash.assistant.core.ai.AssistantEngine
 import com.flash.assistant.core.brand.AssistantBrand
-import com.flash.assistant.core.flavor.FlavorConfig
-import com.flash.assistant.core.license.LicenseManager
-import com.flash.assistant.core.phone.PhoneAction
+import com.flash.assistant.core.data.AppLanguage
 import com.flash.assistant.core.voice.LiveClientState
-import com.flash.assistant.service.FlashAccessibilityService
-import com.flash.assistant.ui.components.EdgeGlowEffect
-import com.flash.assistant.ui.components.OrbVisualizer3D
-import com.flash.assistant.ui.theme.DarkBg
-import com.flash.assistant.ui.theme.ElectricPurple
-import com.flash.assistant.ui.theme.NeonCyan
-
-data class QuickActionItem(
-    val title: String,
-    val icon: ImageVector,
-    val action: PhoneAction
-)
+import com.flash.assistant.ui.components.LiquidGlassBackdrop
+import com.flash.assistant.ui.components.LiquidGlassOrb
+import com.flash.assistant.ui.components.LiquidGlassPanel
+import com.flash.assistant.ui.components.LiquidGlassPill
+import com.flash.assistant.ui.components.toOrbState
+import com.flash.assistant.ui.theme.HoloCyan
+import com.flash.assistant.ui.theme.StatusError
 
 @Composable
 fun HomeScreen(
     engine: AssistantEngine,
-    licenseManager: LicenseManager,
-    onNavigateToForge: (String?) -> Unit,
-    onNavigateToPhoneControl: () -> Unit,
-    onNavigateToSettings: () -> Unit
+    onOpenChat: () -> Unit
 ) {
-    val liveState by engine.liveClient.state.collectAsState()
-    val amplitude by engine.liveClient.amplitude.collectAsState()
-    val settings by engine.memoryRepository.settings.collectAsState()
-    val licenseState by licenseManager.licenseState.collectAsState()
-    val isFlashlightOn by engine.phoneController.isFlashlightOn.collectAsState()
-    val isAccessConnected by FlashAccessibilityService.isServiceActive.collectAsState()
-    val lastResult by engine.lastActionResult.collectAsState()
+    val context = LocalContext.current
+    val haptics = LocalHapticFeedback.current
 
-    var textInput by remember { mutableStateOf("") }
+    val liveState by engine.liveClient.state.collectAsStateWithLifecycle()
+    val amplitude by engine.liveClient.amplitude.collectAsStateWithLifecycle()
+    val liveCaption by engine.liveClient.liveCaption.collectAsStateWithLifecycle()
+    val voiceError by engine.liveClient.lastError.collectAsStateWithLifecycle()
+    val lastReply by engine.lastAssistantReply.collectAsStateWithLifecycle()
+    val lastEngineError by engine.lastError.collectAsStateWithLifecycle()
+    val isProcessing by engine.isProcessing.collectAsStateWithLifecycle()
+    val settings by engine.memoryRepository.settings.collectAsStateWithLifecycle()
 
-    val quickActions = remember(isFlashlightOn) {
-        listOf(
-            QuickActionItem(
-                title = if (isFlashlightOn) "Flashlight Off" else "Flashlight On",
-                icon = Icons.Default.FlashlightOn,
-                action = PhoneAction.ToggleFlashlight(!isFlashlightOn)
-            ),
-            QuickActionItem(
-                title = "Read Screen",
-                icon = Icons.Default.Visibility,
-                action = PhoneAction.ReadScreen
-            ),
-            QuickActionItem(
-                title = "Battery",
-                icon = Icons.Default.BatteryChargingFull,
-                action = PhoneAction.CheckBattery
-            ),
-            QuickActionItem(
-                title = "Phone Pad",
-                icon = Icons.Default.PhoneAndroid,
-                action = PhoneAction.OpenSettings("all")
-            ),
-            QuickActionItem(
-                title = "Forge Website",
-                icon = Icons.Default.Code,
-                action = PhoneAction.LaunchWebsiteForge("Neon Cyber Portfolio")
-            )
-        )
+    var quickInput by remember { mutableStateOf("") }
+    var permissionDeniedPermanently by remember { mutableStateOf(false) }
+
+    val micPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) {
+            permissionDeniedPermanently = false
+            engine.liveClient.connect(settings.voiceName)
+        } else {
+            permissionDeniedPermanently = true
+        }
     }
 
-    Box(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(
-                Brush.verticalGradient(
-                    colors = listOf(DarkBg, Color(0xFF100D22), DarkBg)
-                )
-            )
-            .testTag("home_screen")
-    ) {
-        // Ambient Edge Glow
-        EdgeGlowEffect(
-            state = liveState,
-            isReducedMotion = settings.isReducedMotion
-        )
+    fun triggerVoiceSession() {
+        if (settings.hapticFeedback) {
+            haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+        }
+        when (liveState) {
+            LiveClientState.LISTENING, LiveClientState.CONNECTING -> {
+                engine.liveClient.disconnect()
+            }
+            LiveClientState.SPEAKING -> {
+                engine.liveClient.handleInterruption()
+                engine.liveClient.connect(settings.voiceName)
+            }
+            else -> {
+                if (engine.liveClient.hasMicPermission()) {
+                    engine.liveClient.connect(settings.voiceName)
+                } else {
+                    micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                }
+            }
+        }
+    }
 
+    val isGeminiLiveActive by engine.liveClient.isGeminiLiveActive.collectAsStateWithLifecycle()
+
+    val effectiveOrbState = if (isProcessing && liveState != LiveClientState.SPEAKING) {
+        com.flash.assistant.ui.components.OrbVisualState.THINKING
+    } else {
+        liveState.toOrbState()
+    }
+
+    val stateLabel = when {
+        isProcessing && liveState != LiveClientState.SPEAKING -> "Thinking..."
+        liveState == LiveClientState.LISTENING && isGeminiLiveActive -> "Live voice listening..."
+        liveState == LiveClientState.LISTENING -> "Listening..."
+        liveState == LiveClientState.CONNECTING -> "Connecting voice..."
+        liveState == LiveClientState.SPEAKING && isGeminiLiveActive -> "Live voice speaking..."
+        liveState == LiveClientState.SPEAKING -> "Speaking..."
+        liveState == LiveClientState.ERROR -> "Voice unavailable"
+        else -> if (settings.appLanguage == AppLanguage.BENGALI) "কথা বলতে ট্যাপ করুন" else "Tap orb to speak"
+    }
+
+    val displayError = voiceError ?: lastEngineError
+
+    LiquidGlassBackdrop(isDark = settings.isDarkTheme) {
         Column(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(horizontal = 20.dp, vertical = 16.dp),
+                .padding(horizontal = 20.dp, vertical = 14.dp)
+                .testTag("home_screen"),
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
-            // 1. Top Bar with Branding & Status Chips
+            // Minimal Liquid Glass Header (no "Free" labels, no model badges)
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(top = 8.dp),
+                    .padding(top = 4.dp),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Column {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text(
-                            text = AssistantBrand.FULL_NAME,
-                            fontSize = 24.sp,
-                            fontWeight = FontWeight.Black,
-                            color = NeonCyan,
-                            letterSpacing = 1.sp
-                        )
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Surface(
-                            shape = RoundedCornerShape(8.dp),
-                            color = if (licenseState.isPro) ElectricPurple.copy(alpha = 0.25f) else Color.DarkGray.copy(alpha = 0.4f),
-                            border = androidx.compose.foundation.BorderStroke(
-                                1.dp,
-                                if (licenseState.isPro) ElectricPurple else Color.Gray
-                            )
-                        ) {
-                            Text(
-                                text = if (licenseState.isPro) "PRO" else "FREE",
-                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
-                                fontSize = 10.sp,
-                                fontWeight = FontWeight.Bold,
-                                color = if (licenseState.isPro) ElectricPurple else Color.LightGray
-                            )
-                        }
-                    }
-                    Text(
-                        text = AssistantBrand.TAGLINE,
-                        style = MaterialTheme.typography.labelMedium,
-                        color = ElectricPurple
-                    )
-                }
-
-                // Personality badge (clickable to switch in settings)
-                Surface(
-                    shape = RoundedCornerShape(16.dp),
-                    color = MaterialTheme.colorScheme.surfaceContainer,
-                    border = androidx.compose.foundation.BorderStroke(1.dp, NeonCyan.copy(alpha = 0.4f)),
-                    modifier = Modifier.clickable { onNavigateToSettings() }
-                ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Icon(
-                            imageVector = settings.personality.icon,
-                            contentDescription = "Personality",
-                            tint = NeonCyan,
-                            modifier = Modifier.size(16.dp)
-                        )
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text(
-                            text = settings.personality.displayName.take(14),
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.Medium,
-                            color = MaterialTheme.colorScheme.onSurface
-                        )
-                    }
-                }
-            }
-
-            Spacer(modifier = Modifier.height(14.dp))
-
-            // 2. Status Notice / Accessibility Pill
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 4.dp),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                // Voice indicator
-                Surface(
-                    shape = RoundedCornerShape(12.dp),
-                    color = Color(0xFF141028),
-                    border = androidx.compose.foundation.BorderStroke(1.dp, Color(0xFF2E2452))
-                ) {
-                    Text(
-                        text = "Voice: ${settings.voiceName} (Mature Male)",
-                        fontSize = 11.sp,
-                        color = NeonCyan,
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
-                    )
-                }
-
-                // Accessibility Status Pill
-                Surface(
-                    shape = RoundedCornerShape(12.dp),
-                    color = if (isAccessConnected) Color(0xFF00382E) else Color(0xFF381F00),
-                    border = androidx.compose.foundation.BorderStroke(
-                        1.dp,
-                        if (isAccessConnected) Color(0xFF00E5FF) else Color(0xFFFFB74D)
-                    ),
-                    modifier = Modifier.clickable { onNavigateToPhoneControl() }
-                ) {
-                    Text(
-                        text = if (isAccessConnected) "Accessibility: Active" else "Phone Control: Tap to Enable",
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        color = if (isAccessConnected) Color(0xFF67FFDE) else Color(0xFFFFD54F),
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
-                    )
-                }
-            }
-
-            Spacer(modifier = Modifier.weight(0.1f))
-
-            // 3. Central 3D Cybernetic Orb Visualizer
-            Box(
-                contentAlignment = Alignment.Center,
-                modifier = Modifier.padding(vertical = 12.dp)
-            ) {
-                OrbVisualizer3D(
-                    amplitude = amplitude,
-                    state = liveState,
-                    isReducedMotion = settings.isReducedMotion,
-                    orbSize = 250.dp
+                Text(
+                    text = AssistantBrand.NAME,
+                    fontSize = 22.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.onBackground,
+                    letterSpacing = 0.5.sp
                 )
-            }
 
-            // Live state subtitle
-            Text(
-                text = when (liveState) {
-                    LiveClientState.SPEAKING -> "Flash is speaking (Charon voice)..."
-                    LiveClientState.THINKING -> "Flash is processing..."
-                    LiveClientState.LISTENING -> "Flash is listening. Speak hands-free or tap mic."
-                    LiveClientState.CONNECTING -> "Connecting Gemini Live duplex audio..."
-                    LiveClientState.CONNECTED -> "Duplex audio online."
-                    LiveClientState.ERROR -> "Connection error. Retrying fallback..."
-                    LiveClientState.DISCONNECTED -> "Tap Mic to activate Gemini Live"
-                },
-                style = MaterialTheme.typography.bodyMedium,
-                color = if (liveState == LiveClientState.SPEAKING) NeonCyan else Color(0xFFB5B0CD),
-                fontWeight = FontWeight.Medium
-            )
-
-            // Last action feedback notice
-            if (!lastResult.isNullOrBlank()) {
-                Spacer(modifier = Modifier.height(6.dp))
-                Card(
-                    shape = RoundedCornerShape(14.dp),
-                    colors = CardDefaults.cardColors(containerColor = Color(0xFF17122C)),
-                    border = androidx.compose.foundation.BorderStroke(1.dp, ElectricPurple.copy(alpha = 0.5f))
+                // Clean Language Quick Toggle Pill (Auto / EN / বাংলা)
+                LiquidGlassPill(
+                    isDark = settings.isDarkTheme,
+                    modifier = Modifier.clickable {
+                        val next = when (settings.appLanguage) {
+                            AppLanguage.AUTO -> AppLanguage.BENGALI
+                            AppLanguage.BENGALI -> AppLanguage.ENGLISH
+                            AppLanguage.ENGLISH -> AppLanguage.AUTO
+                        }
+                        engine.memoryRepository.updateLanguage(next)
+                    }
                 ) {
                     Text(
-                        text = "⚡ $lastResult",
+                        text = when (settings.appLanguage) {
+                            AppLanguage.AUTO -> "Auto • EN/বাং"
+                            AppLanguage.ENGLISH -> "English"
+                            AppLanguage.BENGALI -> "বাংলা"
+                        },
                         fontSize = 12.sp,
-                        color = Color(0xFFE4D9FF),
+                        fontWeight = FontWeight.Medium,
+                        color = MaterialTheme.colorScheme.onSurface,
                         modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
                     )
                 }
             }
 
-            Spacer(modifier = Modifier.weight(0.15f))
-
-            // 4. Quick Action Chips
-            LazyRow(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
-                contentPadding = PaddingValues(horizontal = 4.dp)
+            // Floating Live Transcript / Latest Response Glass Pill (inspired by reference screenshot)
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(0.28f),
+                contentAlignment = Alignment.Center
             ) {
-                items(quickActions) { item ->
-                    Surface(
-                        shape = RoundedCornerShape(18.dp),
-                        color = Color(0xFF141029),
-                        border = androidx.compose.foundation.BorderStroke(1.dp, Color(0xFF2C2454)),
-                        modifier = Modifier
-                            .clickable {
-                                if (item.action is PhoneAction.LaunchWebsiteForge) {
-                                    onNavigateToForge("Neon Cyber Portfolio")
-                                } else {
-                                    engine.processUserInput(item.title)
-                                }
-                            }
-                            .testTag("quick_action_${item.title.lowercase().replace(" ", "_")}")
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
-                            verticalAlignment = Alignment.CenterVertically
+                val captionText = when {
+                    liveState == LiveClientState.LISTENING && liveCaption.isNotBlank() -> liveCaption
+                    !lastReply.isNullOrBlank() -> lastReply!!
+                    else -> null
+                }
+
+                this@Column.AnimatedVisibility(
+                    visible = captionText != null,
+                    enter = fadeIn(),
+                    exit = fadeOut()
+                ) {
+                    captionText?.let { text ->
+                        LiquidGlassPanel(
+                            shape = RoundedCornerShape(22.dp),
+                            isDark = settings.isDarkTheme,
+                            modifier = Modifier
+                                .widthIn(max = 520.dp)
+                                .clickable { onOpenChat() }
                         ) {
-                            Icon(
-                                imageVector = item.icon,
-                                contentDescription = item.title,
-                                tint = NeonCyan,
-                                modifier = Modifier.size(18.dp)
-                            )
-                            Spacer(modifier = Modifier.width(8.dp))
+                            val scroll = rememberScrollState()
                             Text(
-                                text = item.title,
-                                fontSize = 13.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                color = MaterialTheme.colorScheme.onSurface
+                                text = text,
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurface,
+                                maxLines = 4,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier
+                                    .padding(horizontal = 16.dp, vertical = 11.dp)
+                                    .verticalScroll(scroll)
                             )
                         }
                     }
                 }
             }
 
-            Spacer(modifier = Modifier.height(16.dp))
+            // Centered Reference AI Orb
+            Box(
+                modifier = Modifier.weight(0.44f),
+                contentAlignment = Alignment.Center
+            ) {
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    LiquidGlassOrb(
+                        orbState = effectiveOrbState,
+                        amplitude = amplitude,
+                        isReducedMotion = settings.isReducedMotion,
+                        orbSize = 236.dp,
+                        onClick = { triggerVoiceSession() }
+                    )
 
-            // 5. Text Input & Mic Control Bar
-            Row(
+                    Spacer(modifier = Modifier.height(10.dp))
+
+                    Text(
+                        text = stateLabel,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = if (liveState == LiveClientState.ERROR) StatusError else MaterialTheme.colorScheme.onSurfaceVariant,
+                        fontWeight = FontWeight.Medium,
+                        textAlign = TextAlign.Center
+                    )
+                }
+            }
+
+            // Error / Permission Prompt Area (transparent error handling, never silent)
+            if (!displayError.isNullOrBlank() || permissionDeniedPermanently) {
+                LiquidGlassPanel(
+                    shape = RoundedCornerShape(16.dp),
+                    isDark = settings.isDarkTheme,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .widthIn(max = 520.dp)
+                        .padding(bottom = 10.dp)
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp, vertical = 10.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = if (permissionDeniedPermanently) {
+                                "Microphone permission is required for voice."
+                            } else {
+                                displayError.orEmpty()
+                            },
+                            fontSize = 12.sp,
+                            color = StatusError,
+                            modifier = Modifier.weight(1f)
+                        )
+                        if (permissionDeniedPermanently) {
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Button(
+                                onClick = {
+                                    val intent = Intent(
+                                        Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                                        Uri.fromParts("package", context.packageName, null)
+                                    )
+                                    context.startActivity(intent)
+                                },
+                                colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.primary),
+                                shape = RoundedCornerShape(10.dp)
+                            ) {
+                                Text("Grant", fontSize = 12.sp)
+                            }
+                        }
+                    }
+                }
+            } else {
+                Spacer(modifier = Modifier.weight(0.06f))
+            }
+
+            // Clean Rounded Liquid Glass Input + Voice Button
+            LiquidGlassPanel(
+                shape = RoundedCornerShape(28.dp),
+                isDark = settings.isDarkTheme,
+                elevated = true,
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(bottom = 8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    .widthIn(max = 600.dp)
             ) {
-                OutlinedTextField(
-                    value = textInput,
-                    onValueChange = { textInput = it },
-                    placeholder = { Text("Ask Flash or command phone...", fontSize = 14.sp) },
+                Row(
                     modifier = Modifier
-                        .weight(1f)
-                        .testTag("chat_input_field"),
-                    shape = RoundedCornerShape(24.dp),
-                    colors = OutlinedTextFieldDefaults.colors(
-                        focusedBorderColor = NeonCyan,
-                        unfocusedBorderColor = Color(0xFF332A5E),
-                        focusedContainerColor = Color(0xFF120E26),
-                        unfocusedContainerColor = Color(0xFF120E26)
-                    ),
-                    singleLine = true,
-                    trailingIcon = {
-                        if (textInput.isNotBlank()) {
-                            IconButton(
-                                onClick = {
-                                    val query = textInput
-                                    textInput = ""
-                                    engine.processUserInput(query) { forgePrompt ->
-                                        onNavigateToForge(forgePrompt)
-                                    }
-                                },
-                                modifier = Modifier.testTag("send_button")
-                            ) {
+                        .fillMaxWidth()
+                        .padding(horizontal = 8.dp, vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    TextField(
+                        value = quickInput,
+                        onValueChange = { quickInput = it },
+                        placeholder = {
+                            Text(
+                                text = if (settings.appLanguage == AppLanguage.BENGALI) "ফ্ল্যাশকে জিজ্ঞাসা করুন..." else "Ask Flash anything...",
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                fontSize = 15.sp
+                            )
+                        },
+                        colors = TextFieldDefaults.colors(
+                            focusedContainerColor = Color.Transparent,
+                            unfocusedContainerColor = Color.Transparent,
+                            focusedIndicatorColor = Color.Transparent,
+                            unfocusedIndicatorColor = Color.Transparent,
+                            focusedTextColor = MaterialTheme.colorScheme.onSurface,
+                            unfocusedTextColor = MaterialTheme.colorScheme.onSurface
+                        ),
+                        singleLine = true,
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("home_input_field")
+                    )
+
+                    if (quickInput.isNotBlank()) {
+                        IconButton(
+                            onClick = {
+                                val text = quickInput
+                                quickInput = ""
+                                engine.processUserInput(text, isVoiceInput = false)
+                            },
+                            modifier = Modifier
+                                .size(48.dp)
+                                .testTag("home_send_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Filled.Send,
+                                contentDescription = "Send message",
+                                tint = MaterialTheme.colorScheme.primary
+                            )
+                        }
+                    } else {
+                        val isActiveVoice = liveState == LiveClientState.LISTENING ||
+                            liveState == LiveClientState.CONNECTING ||
+                            liveState == LiveClientState.SPEAKING
+
+                        Surface(
+                            shape = CircleShape,
+                            color = if (isActiveVoice) HoloCyan.copy(alpha = 0.22f) else MaterialTheme.colorScheme.primary.copy(alpha = 0.16f),
+                            modifier = Modifier
+                                .size(48.dp)
+                                .clip(CircleShape)
+                                .clickable { triggerVoiceSession() }
+                                .testTag("live_mic_toggle_button")
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
                                 Icon(
-                                    imageVector = Icons.AutoMirrored.Filled.Send,
-                                    contentDescription = "Send",
-                                    tint = NeonCyan
+                                    imageVector = when (liveState) {
+                                        LiveClientState.LISTENING -> Icons.Default.GraphicEq
+                                        LiveClientState.SPEAKING -> Icons.Default.Stop
+                                        else -> Icons.Default.Mic
+                                    },
+                                    contentDescription = "Voice toggle",
+                                    tint = if (isActiveVoice) HoloCyan else MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(22.dp)
                                 )
                             }
                         }
                     }
-                )
-
-                // Large Glowing Mic Toggle Button
-                val isMicActive = liveState == LiveClientState.LISTENING || liveState == LiveClientState.SPEAKING
-                Box(
-                    modifier = Modifier
-                        .size(56.dp)
-                        .shadow(
-                            elevation = if (isMicActive) 16.dp else 4.dp,
-                            shape = CircleShape,
-                            ambientColor = NeonCyan,
-                            spotColor = NeonCyan
-                        )
-                        .clip(CircleShape)
-                        .background(
-                            if (isMicActive) {
-                                Brush.linearGradient(listOf(NeonCyan, ElectricPurple))
-                            } else {
-                                Brush.linearGradient(listOf(Color(0xFF211942), Color(0xFF15102C)))
-                            }
-                        )
-                        .border(
-                            width = 2.dp,
-                            color = if (isMicActive) NeonCyan else Color(0xFF453877),
-                            shape = CircleShape
-                        )
-                        .clickable {
-                            if (isMicActive) {
-                                engine.liveClient.disconnect()
-                            } else {
-                                engine.liveClient.connect(settings.voiceName)
-                            }
-                        }
-                        .testTag("live_mic_toggle_button"),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Icon(
-                        imageVector = if (isMicActive) Icons.Default.Mic else Icons.Default.MicOff,
-                        contentDescription = "Gemini Live Mic",
-                        tint = if (isMicActive) Color(0xFF070512) else NeonCyan,
-                        modifier = Modifier.size(26.dp)
-                    )
                 }
             }
         }

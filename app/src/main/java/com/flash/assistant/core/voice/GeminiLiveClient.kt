@@ -1,16 +1,47 @@
 package com.flash.assistant.core.voice
 
+import android.Manifest
 import android.content.Context
-import android.media.AudioAttributes
+import android.content.Intent
+import android.content.pm.PackageManager
 import android.media.AudioFormat
-import android.media.AudioManager
 import android.media.AudioRecord
-import android.media.AudioTrack
 import android.media.MediaRecorder
-import android.os.Build
+import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.speech.RecognitionListener
+import android.speech.RecognizerIntent
+import android.speech.SpeechRecognizer
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
+import android.speech.tts.Voice as AndroidTtsVoice
 import android.util.Log
+import androidx.core.content.ContextCompat
+import com.flash.assistant.core.ai.GeminiBrain
+import com.flash.assistant.core.data.AppLanguage
+import com.flash.assistant.core.data.UserSettings
+import com.flash.assistant.core.memory.MemoryFact
+import com.flash.assistant.core.phone.PhoneAction
+import com.flash.assistant.core.phone.PhoneController
+import com.google.firebase.Firebase
+import com.google.firebase.ai.ai
+import com.google.firebase.ai.type.AudioTranscriptionConfig
+import com.google.firebase.ai.type.FunctionCallPart
+import com.google.firebase.ai.type.FunctionDeclaration
+import com.google.firebase.ai.type.FunctionResponsePart
+import com.google.firebase.ai.type.GenerativeBackend
+import com.google.firebase.ai.type.LiveSession
+import com.google.firebase.ai.type.PublicPreviewAPI
+import com.google.firebase.ai.type.ResponseModality
+import com.google.firebase.ai.type.Schema
+import com.google.firebase.ai.type.SpeechConfig
+import com.google.firebase.ai.type.Tool
+import com.google.firebase.ai.type.Voice as GeminiVoice
+import com.google.firebase.ai.type.content
+import com.google.firebase.ai.type.liveAudioConversationConfig
+import com.google.firebase.ai.type.liveGenerationConfig
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -23,9 +54,17 @@ import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.jsonPrimitive
+import java.io.ByteArrayOutputStream
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
-import kotlin.math.abs
+import kotlin.math.sin
 import kotlin.math.sqrt
 
 enum class LiveClientState {
@@ -41,30 +80,33 @@ enum class LiveClientState {
 sealed class LiveEvent {
     data class UserTranscript(val text: String, val isFinal: Boolean) : LiveEvent()
     data class AssistantText(val text: String, val isComplete: Boolean) : LiveEvent()
-    data class AudioBufferReceived(val pcmData: ByteArray) : LiveEvent()
-    data class ToolCallDetected(val functionName: String, val arguments: Map<String, Any>) : LiveEvent()
-    data class ErrorOccurred(val message: String) : LiveEvent()
+    data class LiveExchange(val userText: String, val assistantText: String) : LiveEvent()
+    data class ErrorOccurred(val message: String, val isPermissionError: Boolean = false) : LiveEvent()
     object Interrupted : LiveEvent()
 }
 
 /**
- * Full-duplex Gemini Live audio client for Flash AI.
- * Handles microphone pipeline, speaker pipeline, echo cancellation,
- * interruption detection, and masculine voice output (default: Charon).
+ * Full-duplex Voice Engine for Flash AI:
+ * 1. Primary Real-Time Voice: Bidirectional **Gemini Live API** (`gemini-3.1-flash-live-preview`)
+ *    via `Firebase.ai.liveModel(...).connect()` + `startAudioConversation(...)` with male `Charon`
+ *    voice, live transcriptions, barge-in interruptions, and Android phone tool calling.
+ * 2. Classic Voice & Chat TTS Fallback: `SpeechRecognizer` / `AudioRecord` + `TextToSpeech`
+ *    masculine voice profile when Live API is disabled in settings or unreachable.
  */
+@OptIn(PublicPreviewAPI::class)
 class GeminiLiveClient(
     private val context: Context,
-    private val scope: CoroutineScope
+    private val scope: CoroutineScope,
+    private val geminiBrain: GeminiBrain,
+    private val phoneController: PhoneController
 ) : TextToSpeech.OnInitListener {
 
     companion object {
-        private const val TAG = "GeminiLiveClient"
-        const val SAMPLE_RATE_IN = 16000
-        const val SAMPLE_RATE_OUT = 24000
-        const val CHANNEL_CONFIG_IN = AudioFormat.CHANNEL_IN_MONO
-        const val CHANNEL_CONFIG_OUT = AudioFormat.CHANNEL_OUT_MONO
-        const val AUDIO_FORMAT = AudioFormat.ENCODING_PCM_16BIT
+        private const val TAG = "FlashVoiceEngine"
+        private const val SAMPLE_RATE_IN = 16000
     }
+
+    private val mainHandler = Handler(Looper.getMainLooper())
 
     private val _state = MutableStateFlow(LiveClientState.DISCONNECTED)
     val state: StateFlow<LiveClientState> = _state.asStateFlow()
@@ -75,20 +117,45 @@ class GeminiLiveClient(
     private val _amplitude = MutableStateFlow(0f)
     val amplitude: StateFlow<Float> = _amplitude.asStateFlow()
 
+    private val _liveCaption = MutableStateFlow("")
+    val liveCaption: StateFlow<String> = _liveCaption.asStateFlow()
+
     private val _activeVoice = MutableStateFlow(VoiceConfig.DEFAULT_VOICE_NAME)
     val activeVoice: StateFlow<String> = _activeVoice.asStateFlow()
 
-    private val isRecording = AtomicBoolean(false)
-    private val isPlaying = AtomicBoolean(false)
-    private val isInterrupted = AtomicBoolean(false)
+    private val _lastError = MutableStateFlow<String?>(null)
+    val lastError: StateFlow<String?> = _lastError.asStateFlow()
 
-    private var audioRecord: AudioRecord? = null
-    private var audioTrack: AudioTrack? = null
-    private var recordJob: Job? = null
-    private var playbackJob: Job? = null
+    private val _isGeminiLiveActive = MutableStateFlow(false)
+    val isGeminiLiveActive: StateFlow<Boolean> = _isGeminiLiveActive.asStateFlow()
 
+    private var speechRecognizer: SpeechRecognizer? = null
     private var tts: TextToSpeech? = null
     private var isTtsReady = false
+
+    private var currentSpeechLocale: String = "en-US"
+    private var currentAppLanguage: AppLanguage = AppLanguage.AUTO
+    private var currentSpeechRate: Float = 1.0f
+    private var currentPitch: Float = 0.90f
+    private var continuousMode: Boolean = true
+    private var useGeminiLiveApi: Boolean = true
+    private var latestSettings: UserSettings = UserSettings()
+    private var latestMemories: List<MemoryFact> = emptyList()
+
+    private var sessionActive = AtomicBoolean(false)
+    private var isListeningActive = AtomicBoolean(false)
+    private var isSpeakingActive = AtomicBoolean(false)
+
+    private var liveSession: LiveSession? = null
+    private var liveConnectJob: Job? = null
+    private var livePulseJob: Job? = null
+    private val liveUserBuffer = StringBuilder()
+    private val liveAssistantBuffer = StringBuilder()
+
+    private var watchdogJob: Job? = null
+    private var speakingPulseJob: Job? = null
+    private var fallbackRecordJob: Job? = null
+    private var audioRecord: AudioRecord? = null
 
     init {
         tts = TextToSpeech(context.applicationContext, this)
@@ -97,253 +164,850 @@ class GeminiLiveClient(
     override fun onInit(status: Int) {
         if (status == TextToSpeech.SUCCESS) {
             tts?.let { engine ->
-                engine.language = Locale.ENGLISH
-                // Pitch lower to match mature, confident masculine voice (Charon style)
-                engine.setPitch(0.92f)
-                engine.setSpeechRate(1.02f)
+                selectMasculineVoice(engine, Locale.US)
+                engine.setPitch(currentPitch)
+                engine.setSpeechRate(currentSpeechRate)
                 engine.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
                     override fun onStart(utteranceId: String?) {
-                        isPlaying.set(true)
+                        isSpeakingActive.set(true)
                         _state.value = LiveClientState.SPEAKING
                     }
 
                     override fun onDone(utteranceId: String?) {
-                        isPlaying.set(false)
+                        isSpeakingActive.set(false)
+                        speakingPulseJob?.cancel()
                         _amplitude.value = 0f
-                        _state.value = LiveClientState.LISTENING
+                        if (sessionActive.get() && continuousMode && !_isGeminiLiveActive.value) {
+                            mainHandler.postDelayed({
+                                if (sessionActive.get() && !isSpeakingActive.get() && !_isGeminiLiveActive.value) {
+                                    startListeningInternal()
+                                }
+                            }, 350)
+                        } else if (!_isGeminiLiveActive.value) {
+                            _state.value = LiveClientState.DISCONNECTED
+                        }
                     }
 
                     @Deprecated("Deprecated in Java")
                     override fun onError(utteranceId: String?) {
-                        isPlaying.set(false)
+                        isSpeakingActive.set(false)
+                        speakingPulseJob?.cancel()
                         _amplitude.value = 0f
-                        _state.value = LiveClientState.LISTENING
+                        if (!_isGeminiLiveActive.value) {
+                            _state.value = LiveClientState.DISCONNECTED
+                        }
                     }
                 })
                 isTtsReady = true
             }
+        } else {
+            Log.e(TAG, "TextToSpeech initialization failed with status: $status")
         }
     }
 
-    /**
-     * Connect to live duplex voice session.
-     * Uses Charon as the initial voice.
-     * Throws clear error if configured voice is unavailable.
-     */
-    fun connect(voiceName: String = VoiceConfig.DEFAULT_VOICE_NAME) {
+    fun isSpeechRecognitionAvailable(): Boolean {
+        return SpeechRecognizer.isRecognitionAvailable(context)
+    }
+
+    fun isTtsAvailable(): Boolean = isTtsReady
+
+    fun hasMicPermission(): Boolean {
+        return ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.RECORD_AUDIO
+        ) == PackageManager.PERMISSION_GRANTED
+    }
+
+    fun updatePreferences(
+        settings: UserSettings,
+        memories: List<MemoryFact> = latestMemories
+    ) {
+        latestSettings = settings
+        latestMemories = memories
+        val validated = VoiceConfig.validateVoice(settings.voiceName)
+        if (validated.isSuccess) {
+            _activeVoice.value = validated.getOrThrow()
+        }
+        currentSpeechRate = settings.speechRate.coerceIn(0.6f, 1.6f)
+        currentPitch = when (_activeVoice.value) {
+            "Fenrir" -> (settings.pitch * 0.90f).coerceIn(0.6f, 1.2f)
+            "Puck" -> (settings.pitch * 1.05f).coerceIn(0.6f, 1.25f)
+            else -> settings.pitch.coerceIn(0.6f, 1.25f)
+        }
+        currentAppLanguage = settings.appLanguage
+        currentSpeechLocale = settings.speechLocale
+        continuousMode = settings.continuousListening
+        useGeminiLiveApi = settings.enableGeminiLiveVoice
+
+        tts?.let {
+            it.setSpeechRate(currentSpeechRate)
+            it.setPitch(currentPitch)
+        }
+    }
+
+    fun connect(voiceName: String = _activeVoice.value) {
         val validation = VoiceConfig.validateVoice(voiceName)
         if (validation.isFailure) {
-            val errorMsg = validation.exceptionOrNull()?.message ?: "Voice unavailable"
+            val msg = validation.exceptionOrNull()?.message ?: "Voice unavailable"
+            _lastError.value = msg
             _state.value = LiveClientState.ERROR
-            scope.launch {
-                _events.emit(LiveEvent.ErrorOccurred(errorMsg))
-            }
+            scope.launch { _events.emit(LiveEvent.ErrorOccurred(msg)) }
             return
         }
 
-        val validatedVoice = validation.getOrThrow()
-        _activeVoice.value = validatedVoice
-        _state.value = LiveClientState.CONNECTING
+        if (!hasMicPermission()) {
+            val msg = "Microphone permission is required for voice conversations."
+            _lastError.value = msg
+            _state.value = LiveClientState.ERROR
+            scope.launch { _events.emit(LiveEvent.ErrorOccurred(msg, isPermissionError = true)) }
+            return
+        }
 
-        scope.launch {
+        val validVoice = validation.getOrThrow()
+        _activeVoice.value = validVoice
+        _lastError.value = null
+        sessionActive.set(true)
+
+        if (isSpeakingActive.get()) {
+            handleInterruption()
+        }
+
+        if (useGeminiLiveApi) {
+            connectGeminiLiveSession(validVoice)
+        } else {
+            startListeningInternal()
+        }
+    }
+
+    private fun connectGeminiLiveSession(voiceName: String) {
+        liveConnectJob?.cancel()
+        liveConnectJob = scope.launch(Dispatchers.IO) {
             try {
-                // Initialize audio pipelines
-                initAudioTrack()
-                initAudioRecord()
+                _state.value = LiveClientState.CONNECTING
+                _liveCaption.value = if (currentAppLanguage == AppLanguage.BENGALI) {
+                    "লাইভ ভয়েস সংযোগ করা হচ্ছে..."
+                } else {
+                    "Connecting live voice..."
+                }
 
-                delay(300) // Simulated handshake
-                _state.value = LiveClientState.CONNECTED
-                delay(200)
+                closeLiveSessionSync()
+
+                val sysPrompt = geminiBrain.buildSystemPrompt(
+                    settings = latestSettings,
+                    memories = latestMemories,
+                    includePhoneToolTags = false
+                ) + "\nLive Voice Rules: Respond naturally in spoken conversation. If the speaker speaks Bengali (বাংলা) or Banglish, reply unmistakably in natural Bengali."
+
+                val liveModel = Firebase.ai(backend = GenerativeBackend.googleAI()).liveModel(
+                    modelName = GeminiBrain.LIVE_API_MODEL,
+                    generationConfig = liveGenerationConfig {
+                        responseModality = ResponseModality.AUDIO
+                        speechConfig = SpeechConfig(voice = GeminiVoice(voiceName))
+                        inputAudioTranscription = AudioTranscriptionConfig()
+                        outputAudioTranscription = AudioTranscriptionConfig()
+                    },
+                    tools = listOf(buildLivePhoneTools()),
+                    systemInstruction = content { text(sysPrompt) }
+                )
+
+                val session = liveModel.connect()
+                if (!sessionActive.get() || !isActive) {
+                    session.close()
+                    return@launch
+                }
+
+                liveSession = session
+                _isGeminiLiveActive.value = true
+                isListeningActive.set(true)
                 _state.value = LiveClientState.LISTENING
-                startAudioInput()
+                _liveCaption.value = ""
+                startLiveOrbPulse()
+
+                val audioConfig = liveAudioConversationConfig {
+                    enableInterruptions = true
+                    functionCallHandler = { call -> handleLiveFunctionCall(call) }
+                    transcriptHandler = { inputTranscript, outputTranscript ->
+                        val userPiece = inputTranscript?.text.orEmpty()
+                        val modelPiece = outputTranscript?.text.orEmpty()
+
+                        if (userPiece.isNotBlank()) {
+                            // If model just finished speaking and user started a new turn, flush previous turn
+                            if (liveAssistantBuffer.isNotEmpty() && liveUserBuffer.isNotEmpty()) {
+                                emitAndResetLiveTurn()
+                            }
+                            liveUserBuffer.append(userPiece)
+                            _state.value = LiveClientState.LISTENING
+                            _liveCaption.value = liveUserBuffer.toString().trim()
+                        }
+                        if (modelPiece.isNotBlank()) {
+                            liveAssistantBuffer.append(modelPiece)
+                            _state.value = LiveClientState.SPEAKING
+                            _liveCaption.value = liveAssistantBuffer.toString().trim()
+                        }
+                    }
+                    goAwayHandler = {
+                        Log.w(TAG, "Gemini Live session received GoAway notice")
+                    }
+                }
+
+                session.startAudioConversation(audioConfig)
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
-                Log.e(TAG, "Connection failed: ${e.message}", e)
-                _state.value = LiveClientState.ERROR
-                _events.emit(LiveEvent.ErrorOccurred("Audio pipeline init failed: ${e.message}"))
+                Log.e(TAG, "Gemini Live API connection failed: ${e.message}", e)
+                _isGeminiLiveActive.value = false
+                livePulseJob?.cancel()
+                closeLiveSessionSync()
+
+                // Surface real error if user is offline or App Check failed, or fall back cleanly if SpeechRecognizer is ready
+                val reason = e.localizedMessage ?: "Live voice connection failed."
+                if (SpeechRecognizer.isRecognitionAvailable(context) && sessionActive.get()) {
+                    _lastError.value = "Live API unavailable ($reason). Switched to standard voice."
+                    startListeningInternal()
+                } else {
+                    sessionActive.set(false)
+                    _lastError.value = reason
+                    _state.value = LiveClientState.ERROR
+                    _events.emit(LiveEvent.ErrorOccurred(reason))
+                }
             }
         }
     }
 
+    private fun emitAndResetLiveTurn() {
+        val u = liveUserBuffer.toString().trim()
+        val a = liveAssistantBuffer.toString().trim()
+        liveUserBuffer.clear()
+        liveAssistantBuffer.clear()
+        if (u.isNotBlank() && a.isNotBlank()) {
+            scope.launch {
+                _events.emit(LiveEvent.LiveExchange(u, a))
+            }
+        }
+    }
+
+    private fun startLiveOrbPulse() {
+        livePulseJob?.cancel()
+        livePulseJob = scope.launch {
+            var phase = 0.0
+            while (isActive && _isGeminiLiveActive.value && sessionActive.get()) {
+                val base = when (_state.value) {
+                    LiveClientState.SPEAKING -> 0.55f + 0.35f * sin(phase).toFloat()
+                    LiveClientState.LISTENING -> 0.22f + 0.14f * sin(phase * 0.7).toFloat()
+                    else -> 0f
+                }
+                _amplitude.value = base.coerceIn(0f, 1f)
+                phase += 0.38
+                delay(60)
+            }
+            _amplitude.value = 0f
+        }
+    }
+
+    private fun buildLivePhoneTools(): Tool {
+        val flashlightDecl = FunctionDeclaration(
+            name = "toggle_flashlight",
+            description = "Turn the device flashlight/torch on or off.",
+            parameters = mapOf(
+                "enable" to Schema.boolean("True to turn flashlight on, false to turn it off")
+            )
+        )
+        val openAppDecl = FunctionDeclaration(
+            name = "open_app",
+            description = "Launch an installed Android app by name.",
+            parameters = mapOf(
+                "appName" to Schema.string("Name of the Android app to open, e.g. YouTube, Camera, Settings")
+            )
+        )
+        val batteryDecl = FunctionDeclaration(
+            name = "check_battery",
+            description = "Check current Android phone battery percentage and charging status.",
+            parameters = emptyMap()
+        )
+        val navDecl = FunctionDeclaration(
+            name = "navigate_device",
+            description = "Perform Android navigation: back, home, recents, or read_screen.",
+            parameters = mapOf(
+                "action" to Schema.string("One of: back, home, recents, read_screen")
+            )
+        )
+        val volDecl = FunctionDeclaration(
+            name = "adjust_volume",
+            description = "Adjust Android media volume up, down, or to a percentage.",
+            parameters = mapOf(
+                "direction" to Schema.string("up, down, or percent"),
+                "percent" to Schema.integer("Optional 0-100 volume level", nullable = true)
+            ),
+            optionalParameters = listOf("percent")
+        )
+        return Tool.functionDeclarations(
+            listOf(flashlightDecl, openAppDecl, batteryDecl, navDecl, volDecl)
+        )
+    }
+
+    private fun handleLiveFunctionCall(call: FunctionCallPart): FunctionResponsePart {
+        val action: PhoneAction? = when (call.name) {
+            "toggle_flashlight" -> {
+                val enable = call.args["enable"]?.jsonPrimitive?.contentOrNull?.toBooleanStrictOrNull() ?: true
+                PhoneAction.ToggleFlashlight(enable)
+            }
+            "open_app" -> {
+                val app = call.args["appName"]?.jsonPrimitive?.contentOrNull.orEmpty()
+                if (app.isNotBlank()) PhoneAction.OpenApp(app) else null
+            }
+            "check_battery" -> PhoneAction.CheckBattery
+            "navigate_device" -> when (call.args["action"]?.jsonPrimitive?.contentOrNull?.lowercase()) {
+                "back" -> PhoneAction.NavigateBack
+                "home" -> PhoneAction.NavigateHome
+                "recents" -> PhoneAction.NavigateRecents
+                "read_screen" -> PhoneAction.ReadScreen
+                else -> null
+            }
+            "adjust_volume" -> {
+                val dir = call.args["direction"]?.jsonPrimitive?.contentOrNull?.lowercase()
+                val pct = call.args["percent"]?.jsonPrimitive?.contentOrNull?.toIntOrNull()
+                when {
+                    pct != null -> PhoneAction.AdjustVolume(levelPercent = pct)
+                    dir == "down" -> PhoneAction.AdjustVolume(delta = -1)
+                    else -> PhoneAction.AdjustVolume(delta = 1)
+                }
+            }
+            else -> null
+        }
+
+        if (action == null) {
+            return FunctionResponsePart(
+                call.name,
+                JsonObject(mapOf("success" to JsonPrimitive(false), "message" to JsonPrimitive("Unsupported tool call.")))
+            )
+        }
+
+        val result = phoneController.executeAction(action, latestSettings) {}
+        return FunctionResponsePart(
+            call.name,
+            JsonObject(
+                mapOf(
+                    "success" to JsonPrimitive(result.success),
+                    "message" to JsonPrimitive(result.message)
+                )
+            )
+        )
+    }
+
     fun disconnect() {
-        stopAudioInput()
+        sessionActive.set(false)
+        liveConnectJob?.cancel()
+        livePulseJob?.cancel()
+        if (_isGeminiLiveActive.value) {
+            emitAndResetLiveTurn()
+        }
+        _isGeminiLiveActive.value = false
+        scope.launch(Dispatchers.IO) {
+            closeLiveSessionSync()
+        }
+        stopListeningInternal()
         stopAudioOutput()
+        _liveCaption.value = ""
         _state.value = LiveClientState.DISCONNECTED
         _amplitude.value = 0f
     }
 
-    private fun initAudioTrack() {
-        val minBufferSize = AudioTrack.getMinBufferSize(
-            SAMPLE_RATE_OUT,
-            CHANNEL_CONFIG_OUT,
-            AUDIO_FORMAT
-        )
-        val bufferSize = minBufferSize * 2
-
-        audioTrack = AudioTrack.Builder()
-            .setAudioAttributes(
-                AudioAttributes.Builder()
-                    .setUsage(AudioAttributes.USAGE_ASSISTANT)
-                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-                    .build()
-            )
-            .setAudioFormat(
-                AudioFormat.Builder()
-                    .setEncoding(AUDIO_FORMAT)
-                    .setSampleRate(SAMPLE_RATE_OUT)
-                    .setChannelMask(CHANNEL_CONFIG_OUT)
-                    .build()
-            )
-            .setBufferSizeInBytes(bufferSize)
-            .setTransferMode(AudioTrack.MODE_STREAM)
-            .build()
-
-        audioTrack?.play()
-    }
-
-    private fun initAudioRecord() {
+    private suspend fun closeLiveSessionSync() {
         try {
-            val minBufferSize = AudioRecord.getMinBufferSize(
-                SAMPLE_RATE_IN,
-                CHANNEL_CONFIG_IN,
-                AUDIO_FORMAT
-            )
-            val bufferSize = minBufferSize * 2
-
-            // Use VOICE_COMMUNICATION for built-in acoustic echo cancellation & noise suppression
-            val audioSource = MediaRecorder.AudioSource.VOICE_COMMUNICATION
-
-            audioRecord = AudioRecord(
-                audioSource,
-                SAMPLE_RATE_IN,
-                CHANNEL_CONFIG_IN,
-                AUDIO_FORMAT,
-                bufferSize
-            )
-        } catch (e: SecurityException) {
-            Log.w(TAG, "Record audio permission not granted yet: ${e.message}")
+            liveSession?.stopAudioConversation()
+            liveSession?.close()
         } catch (e: Exception) {
-            Log.e(TAG, "Failed to create AudioRecord: ${e.message}")
+            Log.w(TAG, "Error closing LiveSession: ${e.message}")
+        } finally {
+            liveSession = null
         }
     }
 
     fun startAudioInput() {
-        if (isRecording.getAndSet(true)) return
+        if (sessionActive.get() && !isListeningActive.get() && !isSpeakingActive.get() && !_isGeminiLiveActive.value) {
+            startListeningInternal()
+        }
+    }
 
-        recordJob = scope.launch(Dispatchers.IO) {
-            val buffer = ShortArray(1024)
-            try {
-                audioRecord?.let { recorder ->
-                    if (recorder.state == AudioRecord.STATE_INITIALIZED) {
-                        recorder.startRecording()
+    private fun startListeningInternal() {
+        if (!hasMicPermission()) {
+            sessionActive.set(false)
+            _state.value = LiveClientState.ERROR
+            _lastError.value = "Microphone permission denied."
+            scope.launch {
+                _events.emit(LiveEvent.ErrorOccurred("Microphone permission denied.", isPermissionError = true))
+            }
+            return
+        }
+
+        mainHandler.post {
+            if (!sessionActive.get()) return@post
+            stopListeningInternalSync()
+
+            if (SpeechRecognizer.isRecognitionAvailable(context)) {
+                startNativeSpeechRecognizer()
+            } else {
+                startAudioRecordFallback()
+            }
+        }
+    }
+
+    private fun startNativeSpeechRecognizer() {
+        try {
+            val recognizer = SpeechRecognizer.createSpeechRecognizer(context.applicationContext)
+            speechRecognizer = recognizer
+
+            val effectiveLocale = when (currentAppLanguage) {
+                AppLanguage.BENGALI -> if (currentSpeechLocale.startsWith("bn")) currentSpeechLocale else "bn-BD"
+                AppLanguage.ENGLISH -> if (currentSpeechLocale.startsWith("en")) currentSpeechLocale else "en-US"
+                AppLanguage.AUTO -> currentSpeechLocale.ifBlank { "en-IN" }
+            }
+
+            recognizer.setRecognitionListener(object : RecognitionListener {
+                override fun onReadyForSpeech(params: Bundle?) {
+                    isListeningActive.set(true)
+                    _state.value = LiveClientState.LISTENING
+                    _liveCaption.value = ""
+                    armWatchdog(28_000L)
+                }
+
+                override fun onBeginningOfSpeech() {
+                    armWatchdog(25_000L)
+                }
+
+                override fun onRmsChanged(rmsdB: Float) {
+                    val normalized = ((rmsdB + 2f) / 12f).coerceIn(0f, 1f)
+                    _amplitude.value = normalized
+                }
+
+                override fun onBufferReceived(buffer: ByteArray?) {}
+
+                override fun onEndOfSpeech() {
+                    isListeningActive.set(false)
+                    _amplitude.value = 0f
+                    armWatchdog(8_000L)
+                }
+
+                override fun onError(error: Int) {
+                    isListeningActive.set(false)
+                    watchdogJob?.cancel()
+                    _amplitude.value = 0f
+
+                    when (error) {
+                        SpeechRecognizer.ERROR_NO_MATCH,
+                        SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> {
+                            if (sessionActive.get() && continuousMode) {
+                                mainHandler.postDelayed({
+                                    if (sessionActive.get() && !isSpeakingActive.get() && _state.value != LiveClientState.THINKING) {
+                                        startListeningInternal()
+                                    }
+                                }, 400)
+                            } else {
+                                sessionActive.set(false)
+                                _state.value = LiveClientState.DISCONNECTED
+                            }
+                        }
+                        SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> {
+                            destroyRecognizerSync()
+                            if (sessionActive.get()) {
+                                mainHandler.postDelayed({ startListeningInternal() }, 500)
+                            }
+                        }
+                        SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> {
+                            sessionActive.set(false)
+                            val msg = "Microphone permission is required."
+                            _lastError.value = msg
+                            _state.value = LiveClientState.ERROR
+                            scope.launch { _events.emit(LiveEvent.ErrorOccurred(msg, isPermissionError = true)) }
+                        }
+                        else -> {
+                            sessionActive.set(false)
+                            val msg = mapSpeechError(error)
+                            _lastError.value = msg
+                            _state.value = LiveClientState.ERROR
+                            scope.launch { _events.emit(LiveEvent.ErrorOccurred(msg)) }
+                        }
                     }
                 }
 
-                while (isActive && isRecording.get()) {
-                    val readSize = audioRecord?.read(buffer, 0, buffer.size) ?: 0
-                    if (readSize > 0) {
-                        // Calculate RMS amplitude for 3D Orb visualizer & voice activity
-                        var sum = 0.0
-                        for (i in 0 until readSize) {
-                            val sample = buffer[i].toDouble()
-                            sum += sample * sample
-                        }
-                        val rms = sqrt(sum / readSize)
-                        val normalizedAmp = (rms / 32768.0).toFloat().coerceIn(0f, 1f)
+                override fun onResults(results: Bundle?) {
+                    isListeningActive.set(false)
+                    watchdogJob?.cancel()
+                    _amplitude.value = 0f
 
-                        // If user starts speaking while assistant is speaking, handle interruption
-                        if (normalizedAmp > 0.15f && isPlaying.get()) {
-                            handleInterruption()
+                    val matches = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                    val transcript = matches?.firstOrNull()?.trim().orEmpty()
+                    if (transcript.isNotEmpty()) {
+                        _liveCaption.value = transcript
+                        _state.value = LiveClientState.THINKING
+                        scope.launch {
+                            _events.emit(LiveEvent.UserTranscript(transcript, isFinal = true))
                         }
-
-                        if (!isPlaying.get()) {
-                            _amplitude.value = normalizedAmp
-                        }
+                    } else if (sessionActive.get() && continuousMode) {
+                        mainHandler.postDelayed({ startListeningInternal() }, 300)
                     } else {
-                        // If AudioRecord has no hardware access in sandbox emulator, simulate gentle baseline pulse
-                        if (!isPlaying.get() && _state.value == LiveClientState.LISTENING) {
-                            delay(100)
+                        sessionActive.set(false)
+                        _state.value = LiveClientState.DISCONNECTED
+                    }
+                }
+
+                override fun onPartialResults(partialResults: Bundle?) {
+                    val partial = partialResults
+                        ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                        ?.firstOrNull()
+                        ?.trim()
+                        .orEmpty()
+                    if (partial.isNotEmpty()) {
+                        _liveCaption.value = partial
+                        scope.launch {
+                            _events.emit(LiveEvent.UserTranscript(partial, isFinal = false))
                         }
                     }
+                }
+
+                override fun onEvent(eventType: Int, params: Bundle?) {}
+            })
+
+            val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+                putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                putExtra(RecognizerIntent.EXTRA_LANGUAGE, effectiveLocale)
+                putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, effectiveLocale)
+                putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
+                putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 3)
+                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1800L)
+                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 1400L)
+            }
+
+            _state.value = LiveClientState.CONNECTING
+            recognizer.startListening(intent)
+        } catch (e: Exception) {
+            Log.e(TAG, "SpeechRecognizer start failed, switching to audio fallback", e)
+            startAudioRecordFallback()
+        }
+    }
+
+    private fun startAudioRecordFallback() {
+        fallbackRecordJob?.cancel()
+        fallbackRecordJob = scope.launch(Dispatchers.IO) {
+            val minBuf = AudioRecord.getMinBufferSize(
+                SAMPLE_RATE_IN,
+                AudioFormat.CHANNEL_IN_MONO,
+                AudioFormat.ENCODING_PCM_16BIT
+            ).coerceAtLeast(4096)
+
+            var recorder: AudioRecord? = null
+            try {
+                recorder = AudioRecord(
+                    MediaRecorder.AudioSource.VOICE_COMMUNICATION,
+                    SAMPLE_RATE_IN,
+                    AudioFormat.CHANNEL_IN_MONO,
+                    AudioFormat.ENCODING_PCM_16BIT,
+                    minBuf * 2
+                )
+            } catch (se: SecurityException) {
+                withContext(Dispatchers.Main) {
+                    sessionActive.set(false)
+                    _state.value = LiveClientState.ERROR
+                    _events.emit(LiveEvent.ErrorOccurred("Microphone permission denied.", isPermissionError = true))
+                }
+                return@launch
+            }
+
+            if (recorder.state != AudioRecord.STATE_INITIALIZED) {
+                recorder.release()
+                withContext(Dispatchers.Main) {
+                    sessionActive.set(false)
+                    _state.value = LiveClientState.ERROR
+                    _lastError.value = "Audio microphone hardware could not be initialized."
+                    _events.emit(LiveEvent.ErrorOccurred("Audio microphone hardware could not be initialized."))
+                }
+                return@launch
+            }
+
+            audioRecord = recorder
+            isListeningActive.set(true)
+            _state.value = LiveClientState.LISTENING
+            _liveCaption.value = "Listening..."
+
+            val pcmOut = ByteArrayOutputStream()
+            val buffer = ShortArray(1024)
+            var heardSpeech = false
+            var lastVoiceMs = System.currentTimeMillis()
+            val startedMs = lastVoiceMs
+
+            try {
+                recorder.startRecording()
+                while (isActive && sessionActive.get() && isListeningActive.get()) {
+                    val read = recorder.read(buffer, 0, buffer.size)
+                    if (read > 0) {
+                        var sum = 0.0
+                        val byteBuf = ByteBuffer.allocate(read * 2).order(ByteOrder.LITTLE_ENDIAN)
+                        for (i in 0 until read) {
+                            val s = buffer[i]
+                            byteBuf.putShort(s)
+                            sum += s.toDouble() * s.toDouble()
+                        }
+                        pcmOut.write(byteBuf.array())
+                        val rms = sqrt(sum / read)
+                        val norm = (rms / 8000.0).toFloat().coerceIn(0f, 1f)
+                        _amplitude.value = norm
+
+                        val now = System.currentTimeMillis()
+                        if (norm > 0.08f) {
+                            heardSpeech = true
+                            lastVoiceMs = now
+                        }
+                        if (heardSpeech && (now - lastVoiceMs) > 1600L) break
+                        if (!heardSpeech && (now - startedMs) > 7000L) break
+                        if ((now - startedMs) > 20_000L) break
+                    } else {
+                        delay(40)
+                    }
+                }
+            } finally {
+                isListeningActive.set(false)
+                _amplitude.value = 0f
+                try {
+                    recorder.stop()
+                    recorder.release()
+                } catch (_: Exception) {}
+                audioRecord = null
+            }
+
+            val pcmBytes = pcmOut.toByteArray()
+            if (!sessionActive.get() || !heardSpeech || pcmBytes.size < 3200) {
+                if (sessionActive.get()) {
+                    sessionActive.set(false)
+                    _state.value = LiveClientState.DISCONNECTED
+                    _liveCaption.value = ""
+                }
+                return@launch
+            }
+
+            _state.value = LiveClientState.THINKING
+            _liveCaption.value = "Transcribing audio..."
+            try {
+                val wavBytes = encodeWav(pcmBytes, SAMPLE_RATE_IN, 1, 16)
+                val transcript = geminiBrain.transcribeAudioBytes(wavBytes, currentAppLanguage)
+                if (transcript.isNotBlank()) {
+                    _liveCaption.value = transcript
+                    _events.emit(LiveEvent.UserTranscript(transcript, isFinal = true))
+                } else {
+                    sessionActive.set(false)
+                    _state.value = LiveClientState.DISCONNECTED
+                    _liveCaption.value = ""
                 }
             } catch (e: Exception) {
-                Log.e(TAG, "Error in audio input loop: ${e.message}")
-            } finally {
-                try {
-                    audioRecord?.stop()
-                } catch (_: Exception) {}
+                sessionActive.set(false)
+                val msg = e.localizedMessage ?: "Audio transcription failed."
+                _lastError.value = msg
+                _state.value = LiveClientState.ERROR
+                _events.emit(LiveEvent.ErrorOccurred(msg))
             }
         }
     }
 
-    fun stopAudioInput() {
-        isRecording.set(false)
-        recordJob?.cancel()
-        recordJob = null
+    private fun armWatchdog(timeoutMs: Long) {
+        watchdogJob?.cancel()
+        watchdogJob = scope.launch {
+            delay(timeoutMs)
+            if (isListeningActive.get() || _state.value == LiveClientState.LISTENING || _state.value == LiveClientState.CONNECTING) {
+                Log.w(TAG, "Microphone watchdog fired after ${timeoutMs}ms — resetting stuck session")
+                stopListeningInternal()
+                if (sessionActive.get()) {
+                    sessionActive.set(false)
+                    _state.value = LiveClientState.DISCONNECTED
+                }
+            }
+        }
     }
 
-    /**
-     * Interruption handling: User speaking pauses or interrupts assistant response instantly.
-     */
+    private fun stopListeningInternal() {
+        isListeningActive.set(false)
+        watchdogJob?.cancel()
+        fallbackRecordJob?.cancel()
+        mainHandler.post { stopListeningInternalSync() }
+    }
+
+    private fun stopListeningInternalSync() {
+        destroyRecognizerSync()
+        try {
+            audioRecord?.stop()
+            audioRecord?.release()
+            audioRecord = null
+        } catch (_: Exception) {}
+    }
+
+    private fun destroyRecognizerSync() {
+        try {
+            speechRecognizer?.cancel()
+            speechRecognizer?.destroy()
+        } catch (_: Exception) {}
+        speechRecognizer = null
+    }
+
+    fun setThinkingState() {
+        _state.value = LiveClientState.THINKING
+    }
+
+    fun setErrorState(message: String) {
+        _lastError.value = message
+        _state.value = LiveClientState.ERROR
+    }
+
+    fun setIdleState() {
+        if (!isSpeakingActive.get() && !isListeningActive.get() && !_isGeminiLiveActive.value) {
+            _state.value = LiveClientState.DISCONNECTED
+        }
+    }
+
     fun handleInterruption() {
-        if (isInterrupted.compareAndSet(false, true)) {
-            Log.d(TAG, "Interruption detected! Halting assistant audio playback.")
-            tts?.stop()
-            try {
-                audioTrack?.pause()
-                audioTrack?.flush()
-            } catch (_: Exception) {}
-
-            isPlaying.set(false)
-            _state.value = LiveClientState.LISTENING
-            scope.launch {
-                _events.emit(LiveEvent.Interrupted)
-                delay(200)
-                isInterrupted.set(false)
-            }
-        }
+        speakingPulseJob?.cancel()
+        tts?.stop()
+        isSpeakingActive.set(false)
+        _amplitude.value = 0f
+        scope.launch { _events.emit(LiveEvent.Interrupted) }
     }
 
     fun speakText(text: String, utteranceId: String = System.currentTimeMillis().toString()) {
         if (!isTtsReady || text.isBlank()) return
-        handleInterruption() // clear prior
-        isPlaying.set(true)
+
+        val spokenText = cleanMarkdownForSpeech(text)
+        if (spokenText.isBlank()) return
+
+        handleInterruption()
+        isSpeakingActive.set(true)
         _state.value = LiveClientState.SPEAKING
 
-        // Simulate voice waveform during TTS
-        scope.launch {
-            val words = text.split(" ")
+        val hasBengali = spokenText.any { it in '\u0980'..'\u09FF' }
+        val targetLocale = if (hasBengali) {
+            val bd = Locale("bn", "BD")
+            if (tts?.isLanguageAvailable(bd) ?: -1 >= TextToSpeech.LANG_AVAILABLE) bd else Locale("bn", "IN")
+        } else {
+            when (currentSpeechLocale) {
+                "en-IN" -> Locale("en", "IN")
+                "en-GB" -> Locale.UK
+                else -> Locale.US
+            }
+        }
+
+        tts?.let { engine ->
+            selectMasculineVoice(engine, targetLocale)
+            engine.setSpeechRate(currentSpeechRate)
+            engine.setPitch(currentPitch)
+            val params = Bundle().apply {
+                putFloat(TextToSpeech.Engine.KEY_PARAM_VOLUME, 1.0f)
+            }
+            engine.speak(spokenText, TextToSpeech.QUEUE_FLUSH, params, utteranceId)
+        }
+
+        speakingPulseJob?.cancel()
+        speakingPulseJob = scope.launch {
+            val words = spokenText.split(Regex("\\s+"))
             for (word in words) {
-                if (!isPlaying.get()) break
-                _amplitude.value = (0.35f + (word.length % 5) * 0.12f).coerceIn(0.2f, 0.95f)
-                delay(120)
+                if (!isSpeakingActive.get()) break
+                _amplitude.value = (0.35f + (word.length % 5) * 0.13f).coerceIn(0.25f, 0.95f)
+                delay(140)
             }
             _amplitude.value = 0f
         }
+    }
 
-        val params = android.os.Bundle()
-        params.putFloat(TextToSpeech.Engine.KEY_PARAM_VOLUME, 1.0f)
-        tts?.speak(text, TextToSpeech.QUEUE_FLUSH, params, utteranceId)
+    private fun selectMasculineVoice(engine: TextToSpeech, locale: Locale) {
+        try {
+            engine.language = locale
+            val voices = engine.voices ?: return
+            val matchingLocale = voices.filter {
+                it.locale.language.equals(locale.language, ignoreCase = true) && !it.isNetworkConnectionRequired
+            }.ifEmpty {
+                voices.filter { it.locale.language.equals(locale.language, ignoreCase = true) }
+            }
+
+            val maleHints = listOf("male", "-iom", "-tpd", "-sfb", "-bnc", "-iob", "-tpf", "m0")
+            val femaleHints = listOf("female", "-tpc", "-sfg", "-iol", "-iog", "-x-sfg", "-x-tpc", "f0")
+
+            val preferredMale: AndroidTtsVoice? = matchingLocale.firstOrNull { v ->
+                val name = v.name.lowercase()
+                maleHints.any { name.contains(it) } && femaleHints.none { name.contains(it) }
+            } ?: matchingLocale.firstOrNull { v ->
+                val name = v.name.lowercase()
+                femaleHints.none { name.contains(it) }
+            }
+
+            if (preferredMale != null) {
+                engine.voice = preferredMale
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "Voice selection note: ${e.message}")
+        }
     }
 
     fun stopAudioOutput() {
-        isPlaying.set(false)
+        speakingPulseJob?.cancel()
+        isSpeakingActive.set(false)
         tts?.stop()
-        try {
-            audioTrack?.pause()
-            audioTrack?.flush()
-        } catch (_: Exception) {}
         _amplitude.value = 0f
     }
 
     fun release() {
         disconnect()
+        mainHandler.post { destroyRecognizerSync() }
         try {
-            audioRecord?.release()
-            audioRecord = null
-            audioTrack?.release()
-            audioTrack = null
             tts?.shutdown()
             tts = null
         } catch (_: Exception) {}
+    }
+
+    private fun cleanMarkdownForSpeech(raw: String): String {
+        return raw
+            .replace(Regex("```[\\s\\S]*?```"), " Here is the code snippet on screen. ")
+            .replace(Regex("`([^`]+)`"), "$1")
+            .replace(Regex("[*_#>~]+"), " ")
+            .replace(Regex("\\s+"), " ")
+            .trim()
+    }
+
+    private fun mapSpeechError(code: Int): String {
+        return when (code) {
+            SpeechRecognizer.ERROR_AUDIO -> "Audio recording error. Check microphone availability."
+            SpeechRecognizer.ERROR_CLIENT -> "Speech recognizer client error."
+            SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> "Microphone permission is required."
+            SpeechRecognizer.ERROR_NETWORK -> "Network error during speech recognition."
+            SpeechRecognizer.ERROR_NETWORK_TIMEOUT -> "Network timed out during speech recognition."
+            SpeechRecognizer.ERROR_NO_MATCH -> "Didn't catch that. Tap the orb and try again."
+            SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> "Speech recognizer is busy. Resetting..."
+            SpeechRecognizer.ERROR_SERVER -> "Speech recognition server error."
+            SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> "No speech detected."
+            else -> "Speech recognition error (code $code)."
+        }
+    }
+
+    private fun encodeWav(pcmData: ByteArray, sampleRate: Int, channels: Int, bitsPerSample: Int): ByteArray {
+        val byteRate = sampleRate * channels * bitsPerSample / 8
+        val totalDataLen = pcmData.size + 36
+        val out = ByteArrayOutputStream(pcmData.size + 44)
+        out.write("RIFF".toByteArray(Charsets.US_ASCII))
+        out.write(intToLittleEndian(totalDataLen))
+        out.write("WAVE".toByteArray(Charsets.US_ASCII))
+        out.write("fmt ".toByteArray(Charsets.US_ASCII))
+        out.write(intToLittleEndian(16))
+        out.write(shortToLittleEndian(1))
+        out.write(shortToLittleEndian(channels.toShort()))
+        out.write(intToLittleEndian(sampleRate))
+        out.write(intToLittleEndian(byteRate))
+        out.write(shortToLittleEndian((channels * bitsPerSample / 8).toShort()))
+        out.write(shortToLittleEndian(bitsPerSample.toShort()))
+        out.write("data".toByteArray(Charsets.US_ASCII))
+        out.write(intToLittleEndian(pcmData.size))
+        out.write(pcmData)
+        return out.toByteArray()
+    }
+
+    private fun intToLittleEndian(value: Int): ByteArray {
+        return ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN).putInt(value).array()
+    }
+
+    private fun shortToLittleEndian(value: Short): ByteArray {
+        return ByteBuffer.allocate(2).order(ByteOrder.LITTLE_ENDIAN).putShort(value).array()
     }
 }

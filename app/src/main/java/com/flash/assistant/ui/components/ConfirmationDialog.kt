@@ -1,6 +1,5 @@
 package com.flash.assistant.ui.components
 
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -10,11 +9,9 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.WarningAmber
+import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -27,12 +24,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import com.flash.assistant.core.phone.PendingConfirmation
-import com.flash.assistant.ui.theme.ElectricPurple
-import com.flash.assistant.ui.theme.NeonCyan
 
-/**
- * Pixel-inspired safety confirmation dialog for sensitive phone operations.
- */
 @Composable
 fun ConfirmationDialog(
     pending: PendingConfirmation,
@@ -40,15 +32,12 @@ fun ConfirmationDialog(
     onDismiss: () -> Unit
 ) {
     Dialog(onDismissRequest = onDismiss) {
-        Card(
+        LiquidGlassPanel(
             shape = RoundedCornerShape(28.dp),
-            colors = CardDefaults.cardColors(
-                containerColor = MaterialTheme.colorScheme.surfaceContainerHigh
-            ),
-            border = BorderStroke(1.5.dp, NeonCyan.copy(alpha = 0.6f)),
+            elevated = true,
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(16.dp)
+                .padding(8.dp)
                 .testTag("action_confirmation_dialog")
         ) {
             Column(
@@ -58,22 +47,22 @@ fun ConfirmationDialog(
             ) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
                     Icon(
-                        imageVector = Icons.Default.WarningAmber,
-                        contentDescription = "Warning",
-                        tint = NeonCyan
+                        imageVector = Icons.Default.Shield,
+                        contentDescription = "Confirmation Required",
+                        tint = MaterialTheme.colorScheme.primary
                     )
                     Text(
                         text = pending.title,
                         style = MaterialTheme.typography.titleLarge,
-                        fontWeight = FontWeight.Bold,
+                        fontWeight = FontWeight.SemiBold,
                         color = MaterialTheme.colorScheme.onSurface
                     )
                 }
 
-                Spacer(modifier = Modifier.height(16.dp))
+                Spacer(modifier = Modifier.height(14.dp))
 
                 Text(
                     text = pending.description,
@@ -86,10 +75,10 @@ fun ConfirmationDialog(
                 Text(
                     text = pending.warning,
                     style = MaterialTheme.typography.bodyMedium,
-                    color = ElectricPurple
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
 
-                Spacer(modifier = Modifier.height(24.dp))
+                Spacer(modifier = Modifier.height(22.dp))
 
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -106,13 +95,13 @@ fun ConfirmationDialog(
                     Button(
                         onClick = onConfirm,
                         colors = ButtonDefaults.buttonColors(
-                            containerColor = NeonCyan,
+                            containerColor = MaterialTheme.colorScheme.primary,
                             contentColor = MaterialTheme.colorScheme.onPrimary
                         ),
                         shape = RoundedCornerShape(14.dp),
                         modifier = Modifier.testTag("confirm_action_button")
                     ) {
-                        Text("Confirm & Execute", fontWeight = FontWeight.Bold)
+                        Text("Confirm", fontWeight = FontWeight.SemiBold)
                     }
                 }
             }

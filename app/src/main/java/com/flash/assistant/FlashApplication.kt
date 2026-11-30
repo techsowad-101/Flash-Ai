@@ -2,6 +2,7 @@ package com.flash.assistant
 
 import android.app.Application
 import com.flash.assistant.core.ai.AssistantEngine
+import com.flash.assistant.core.ai.GeminiBrain
 import com.flash.assistant.core.license.LicenseManager
 import com.flash.assistant.core.memory.MemoryRepository
 import com.flash.assistant.core.phone.PhoneController
@@ -14,11 +15,13 @@ class FlashApplication : Application() {
 
     val appScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
 
+    lateinit var geminiBrain: GeminiBrain
+        private set
     lateinit var phoneController: PhoneController
         private set
-    lateinit var liveClient: GeminiLiveClient
-        private set
     lateinit var memoryRepository: MemoryRepository
+        private set
+    lateinit var liveClient: GeminiLiveClient
         private set
     lateinit var licenseManager: LicenseManager
         private set
@@ -27,16 +30,18 @@ class FlashApplication : Application() {
 
     override fun onCreate() {
         super.onCreate()
+        geminiBrain = GeminiBrain()
         phoneController = PhoneController(this)
-        liveClient = GeminiLiveClient(this, appScope)
-        memoryRepository = MemoryRepository(this)
+        memoryRepository = MemoryRepository(this, appScope)
+        liveClient = GeminiLiveClient(this, appScope, geminiBrain, phoneController)
         licenseManager = LicenseManager(this)
         assistantEngine = AssistantEngine(
             context = this,
             scope = appScope,
             phoneController = phoneController,
             liveClient = liveClient,
-            memoryRepository = memoryRepository
+            memoryRepository = memoryRepository,
+            geminiBrain = geminiBrain
         )
     }
 

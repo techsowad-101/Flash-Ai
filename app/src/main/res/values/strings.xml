@@ -1,0 +1,4 @@
+<resources>
+    <string name="app_name">Flash AI</string>
+    <string name="accessibility_service_description">Flash AI Accessibility Service enables hands-free voice control for navigating Back, Home, Recent Apps, reading visible screen content, and interacting with controls when explicitly authorized.</string>
+</resources>

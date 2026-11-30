@@ -1,0 +1,6 @@
+{
+  "name": "Flash AI",
+  "description": "Flash AI - Your Intelligent AI Companion with voice phone control, 3D visualizer, and Website Forge.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

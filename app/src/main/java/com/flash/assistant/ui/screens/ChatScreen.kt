@@ -1,56 +1,59 @@
 package com.flash.assistant.ui.screens
 
 import android.Manifest
+import android.content.pm.PackageManager
+import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.background
+import androidx.compose.animation.animateContentSize
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.isImeVisible
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Send
-import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.filled.Add
-import androidx.compose.material.icons.filled.Check
-import androidx.compose.material.icons.filled.ContentCopy
-import androidx.compose.material.icons.filled.DeleteOutline
-import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.AddCircleOutline
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.Menu
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.Public
 import androidx.compose.material.icons.filled.Refresh
-import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.DrawerValue
-import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.ModalDrawerSheet
 import androidx.compose.material3.ModalNavigationDrawer
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -69,70 +72,160 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.flash.assistant.core.ai.AssistantEngine
+import com.flash.assistant.core.attachments.AttachmentHelper
+import com.flash.assistant.core.attachments.ChatAttachment
 import com.flash.assistant.core.data.AppLanguage
 import com.flash.assistant.core.data.ChatTaskMode
 import com.flash.assistant.core.data.ConversationEntity
 import com.flash.assistant.core.memory.ChatMessage
-import com.flash.assistant.core.memory.MessageSender
 import com.flash.assistant.core.voice.LiveClientState
-import com.flash.assistant.ui.components.GroundingSourcesSection
+import com.flash.assistant.ui.components.AttachmentOptionsSheetContent
+import com.flash.assistant.ui.components.ChatDrawerContent
+import com.flash.assistant.ui.components.ChatMessageItem
 import com.flash.assistant.ui.components.LiquidGlassBackdrop
 import com.flash.assistant.ui.components.LiquidGlassOrb
 import com.flash.assistant.ui.components.LiquidGlassPanel
 import com.flash.assistant.ui.components.LiquidGlassPill
-import com.flash.assistant.ui.components.MarkdownText
 import com.flash.assistant.ui.components.OrbVisualState
+import com.flash.assistant.ui.components.PendingAttachmentsStrip
 import com.flash.assistant.ui.theme.HoloCyan
-import com.flash.assistant.ui.theme.ObsidianBg
 import com.flash.assistant.ui.theme.StatusError
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import java.io.File
 
+@OptIn(ExperimentalLayoutApi::class, ExperimentalMaterial3Api::class)
 @Composable
 fun ChatScreen(
     engine: AssistantEngine
 ) {
+    val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val drawerState = rememberDrawerState(initialValue = DrawerValue.Closed)
+    val isImeVisible = WindowInsets.isImeVisible
 
     val messages by engine.memoryRepository.activeMessages.collectAsStateWithLifecycle()
     val streamingMessage by engine.streamingMessage.collectAsStateWithLifecycle()
     val conversations by engine.memoryRepository.conversations.collectAsStateWithLifecycle()
     val activeConvId by engine.memoryRepository.activeConversationId.collectAsStateWithLifecycle()
     val searchQuery by engine.memoryRepository.searchQuery.collectAsStateWithLifecycle()
+    val selectedFolder by engine.memoryRepository.selectedFolder.collectAsStateWithLifecycle()
+    val availableFolders by engine.memoryRepository.availableFolders.collectAsStateWithLifecycle()
     val isProcessing by engine.isProcessing.collectAsStateWithLifecycle()
     val liveState by engine.liveClient.state.collectAsStateWithLifecycle()
+    val voiceError by engine.liveClient.lastError.collectAsStateWithLifecycle()
+    val liveCaption by engine.liveClient.liveCaption.collectAsStateWithLifecycle()
     val settings by engine.memoryRepository.settings.collectAsStateWithLifecycle()
 
     var inputText by remember { mutableStateOf("") }
     var forceWebSearch by remember { mutableStateOf(false) }
+    var pendingAttachments by remember { mutableStateOf<List<ChatAttachment>>(emptyList()) }
+    var showAttachmentSheet by remember { mutableStateOf(false) }
+    var pendingCameraFile by remember { mutableStateOf<File?>(null) }
+
     var renameTarget by remember { mutableStateOf<ConversationEntity?>(null) }
     var renameText by remember { mutableStateOf("") }
+    var folderTarget by remember { mutableStateOf<ConversationEntity?>(null) }
+    var customFolderText by remember { mutableStateOf("") }
     var deleteTarget by remember { mutableStateOf<ConversationEntity?>(null) }
+    var editMessageTarget by remember { mutableStateOf<ChatMessage?>(null) }
+    var editMessageText by remember { mutableStateOf("") }
 
     val listState = rememberLazyListState()
     val activeConvTitle = conversations.find { it.id == activeConvId }?.title ?: "New Chat"
 
+    // Permissions & Pickers (Zero-permission Photo Picker & Storage Access Framework)
     val micPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
     ) { granted ->
         if (granted) {
             engine.liveClient.connect(settings.voiceName)
+        } else {
+            Toast.makeText(context, "Microphone permission is required for voice", Toast.LENGTH_SHORT).show()
         }
     }
 
-    LaunchedEffect(messages.size, streamingMessage?.text?.length) {
+    val photoPickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.PickVisualMedia()
+    ) { uri ->
+        if (uri != null) {
+            scope.launch {
+                val res = AttachmentHelper.importFromUri(context, uri)
+                if (res.isSuccess) {
+                    pendingAttachments = pendingAttachments + res.getOrThrow()
+                } else {
+                    Toast.makeText(context, res.exceptionOrNull()?.message ?: "Failed to attach image", Toast.LENGTH_SHORT).show()
+                }
+            }
+        }
+    }
+
+    val documentPickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            scope.launch {
+                val res = AttachmentHelper.importFromUri(context, uri)
+                if (res.isSuccess) {
+                    pendingAttachments = pendingAttachments + res.getOrThrow()
+                } else {
+                    Toast.makeText(context, res.exceptionOrNull()?.message ?: "Failed to attach document", Toast.LENGTH_SHORT).show()
+                }
+            }
+        }
+    }
+
+    val cameraCaptureLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.TakePicture()
+    ) { success ->
+        val capturedFile = pendingCameraFile
+        pendingCameraFile = null
+        if (success && capturedFile != null) {
+            scope.launch {
+                val res = AttachmentHelper.importCameraFile(context, capturedFile)
+                if (res.isSuccess) {
+                    pendingAttachments = pendingAttachments + res.getOrThrow()
+                } else {
+                    Toast.makeText(context, res.exceptionOrNull()?.message ?: "Camera import failed", Toast.LENGTH_SHORT).show()
+                }
+            }
+        } else {
+            capturedFile?.delete()
+        }
+    }
+
+    fun launchCameraCapture() {
+        val (uri, file) = AttachmentHelper.createCameraOutputUri(context)
+        pendingCameraFile = file
+        cameraCaptureLauncher.launch(uri)
+    }
+
+    val cameraPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) {
+            launchCameraCapture()
+        } else {
+            Toast.makeText(context, "Camera permission is required to take a photo", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    // Auto-scroll to latest message on new messages, streaming chunks, AND keyboard opening
+    LaunchedEffect(messages.size, streamingMessage?.text?.length, isImeVisible) {
         val total = messages.size + if (streamingMessage != null) 1 else 0
         if (total > 0) {
+            if (isImeVisible) delay(90)
             listState.animateScrollToItem(total - 1)
         }
     }
@@ -142,119 +235,43 @@ fun ChatScreen(
         drawerContent = {
             ModalDrawerSheet(
                 drawerContainerColor = if (settings.isDarkTheme) Color(0xFF0A0F1E) else MaterialTheme.colorScheme.surface,
-                modifier = Modifier.width(304.dp)
+                modifier = Modifier.width(312.dp)
             ) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxHeight()
-                        .padding(16.dp)
-                ) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text(
-                            text = "Conversations",
-                            style = MaterialTheme.typography.titleLarge,
-                            fontWeight = FontWeight.SemiBold,
-                            color = MaterialTheme.colorScheme.onSurface
-                        )
-                        IconButton(
-                            onClick = {
-                                scope.launch {
-                                    engine.memoryRepository.createNewConversation()
-                                    drawerState.close()
-                                }
-                            },
-                            modifier = Modifier.testTag("drawer_new_chat_button")
-                        ) {
-                            Icon(Icons.Default.Add, contentDescription = "New Chat", tint = MaterialTheme.colorScheme.primary)
+                ChatDrawerContent(
+                    conversations = conversations,
+                    activeConvId = activeConvId,
+                    searchQuery = searchQuery,
+                    selectedFolder = selectedFolder,
+                    availableFolders = availableFolders,
+                    onSearchChange = { engine.memoryRepository.setSearchQuery(it) },
+                    onSelectFolderFilter = { engine.memoryRepository.selectFolderFilter(it) },
+                    onNewChat = {
+                        scope.launch {
+                            engine.memoryRepository.createNewConversation()
+                            drawerState.close()
                         }
-                    }
-
-                    Spacer(modifier = Modifier.height(10.dp))
-
-                    // Search conversations
-                    OutlinedTextField(
-                        value = searchQuery,
-                        onValueChange = { engine.memoryRepository.setSearchQuery(it) },
-                        placeholder = { Text("Search chats...", fontSize = 13.sp) },
-                        leadingIcon = { Icon(Icons.Default.Search, contentDescription = "Search", modifier = Modifier.size(18.dp)) },
-                        singleLine = true,
-                        shape = RoundedCornerShape(18.dp),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .testTag("search_conversations_input")
-                    )
-
-                    Spacer(modifier = Modifier.height(12.dp))
-                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                    Spacer(modifier = Modifier.height(8.dp))
-
-                    LazyColumn(
-                        modifier = Modifier.weight(1f),
-                        verticalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        items(conversations, key = { it.id }) { conv ->
-                            val isSelected = conv.id == activeConvId
-                            Surface(
-                                shape = RoundedCornerShape(14.dp),
-                                color = if (isSelected) MaterialTheme.colorScheme.primary.copy(alpha = 0.16f) else Color.Transparent,
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clip(RoundedCornerShape(14.dp))
-                                    .clickable {
-                                        engine.memoryRepository.selectConversation(conv.id)
-                                        scope.launch { drawerState.close() }
-                                    }
-                                    .testTag("conversation_item_${conv.id}")
-                            ) {
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .padding(horizontal = 12.dp, vertical = 10.dp),
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    Text(
-                                        text = conv.title,
-                                        fontSize = 14.sp,
-                                        fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal,
-                                        color = MaterialTheme.colorScheme.onSurface,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                        modifier = Modifier.weight(1f)
-                                    )
-                                    IconButton(
-                                        onClick = {
-                                            renameTarget = conv
-                                            renameText = conv.title
-                                        },
-                                        modifier = Modifier.size(32.dp)
-                                    ) {
-                                        Icon(
-                                            Icons.Default.Edit,
-                                            contentDescription = "Rename",
-                                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                            modifier = Modifier.size(16.dp)
-                                        )
-                                    }
-                                    IconButton(
-                                        onClick = { deleteTarget = conv },
-                                        modifier = Modifier.size(32.dp)
-                                    ) {
-                                        Icon(
-                                            Icons.Default.DeleteOutline,
-                                            contentDescription = "Delete",
-                                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                            modifier = Modifier.size(16.dp)
-                                        )
-                                    }
-                                }
-                            }
+                    },
+                    onSelectConversation = { id ->
+                        engine.memoryRepository.selectConversation(id)
+                        scope.launch { drawerState.close() }
+                    },
+                    onRenameConversation = { conv ->
+                        renameTarget = conv
+                        renameText = conv.title
+                    },
+                    onMoveFolder = { conv ->
+                        folderTarget = conv
+                        customFolderText = conv.folder
+                    },
+                    onTogglePin = { conv ->
+                        scope.launch {
+                            engine.memoryRepository.togglePinConversation(conv.id, conv.isPinned)
                         }
+                    },
+                    onDeleteConversation = { conv ->
+                        deleteTarget = conv
                     }
-                }
+                )
             }
         }
     ) {
@@ -268,13 +285,15 @@ fun ChatScreen(
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                        .padding(horizontal = 10.dp, vertical = 8.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
                     IconButton(
                         onClick = { scope.launch { drawerState.open() } },
-                        modifier = Modifier.testTag("open_history_drawer")
+                        modifier = Modifier
+                            .size(48.dp)
+                            .testTag("open_history_drawer")
                     ) {
                         Icon(Icons.Default.Menu, contentDescription = "Chat History", tint = MaterialTheme.colorScheme.onSurface)
                     }
@@ -288,7 +307,7 @@ fun ChatScreen(
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier
                             .weight(1f)
-                            .padding(horizontal = 8.dp)
+                            .padding(horizontal = 6.dp)
                             .clickable {
                                 conversations.find { it.id == activeConvId }?.let { conv ->
                                     renameTarget = conv
@@ -324,7 +343,9 @@ fun ChatScreen(
                         onClick = {
                             scope.launch { engine.memoryRepository.createNewConversation() }
                         },
-                        modifier = Modifier.testTag("new_chat_button")
+                        modifier = Modifier
+                            .size(48.dp)
+                            .testTag("new_chat_button")
                     ) {
                         Icon(Icons.Default.Add, contentDescription = "New Chat", tint = MaterialTheme.colorScheme.onSurface)
                     }
@@ -345,7 +366,7 @@ fun ChatScreen(
                             LiquidGlassOrb(
                                 orbState = OrbVisualState.IDLE,
                                 isReducedMotion = settings.isReducedMotion,
-                                orbSize = 112.dp,
+                                orbSize = if (isImeVisible) 74.dp else 112.dp,
                                 onClick = {
                                     if (engine.liveClient.hasMicPermission()) {
                                         engine.liveClient.connect(settings.voiceName)
@@ -387,7 +408,11 @@ fun ChatScreen(
                                         engine.liveClient.speakText(msg.text)
                                     }
                                 },
-                                onRegenerate = { engine.regenerateResponse(msg) }
+                                onRegenerate = { engine.regenerateResponse(msg) },
+                                onEditUserMessage = { target ->
+                                    editMessageTarget = target
+                                    editMessageText = target.text
+                                }
                             )
                         }
 
@@ -406,21 +431,104 @@ fun ChatScreen(
                     }
                 }
 
-                // Modern Rounded Liquid Glass Chat Input
+                // Voice Status / Error Banner inside Chat (with Retry when Live API fails)
+                if (liveState == LiveClientState.CONNECTING ||
+                    liveState == LiveClientState.LISTENING ||
+                    (liveState == LiveClientState.ERROR && !voiceError.isNullOrBlank())
+                ) {
+                    LiquidGlassPanel(
+                        shape = RoundedCornerShape(16.dp),
+                        isDark = settings.isDarkTheme,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp, vertical = 4.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 12.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Text(
+                                text = when (liveState) {
+                                    LiveClientState.ERROR -> voiceError.orEmpty()
+                                    LiveClientState.CONNECTING -> liveCaption.ifBlank { "Connecting Live Voice..." }
+                                    else -> liveCaption.ifBlank { "Listening..." }
+                                },
+                                fontSize = 12.sp,
+                                color = if (liveState == LiveClientState.ERROR) StatusError else HoloCyan,
+                                modifier = Modifier.weight(1f),
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            if (liveState == LiveClientState.ERROR) {
+                                Button(
+                                    onClick = { engine.retryVoiceConnection() },
+                                    shape = RoundedCornerShape(10.dp),
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                    modifier = Modifier.testTag("chat_voice_retry_button")
+                                ) {
+                                    Icon(Icons.Default.Refresh, contentDescription = "Retry", modifier = Modifier.size(14.dp))
+                                    Spacer(modifier = Modifier.width(4.dp))
+                                    Text("Retry", fontSize = 11.5.sp)
+                                }
+                                IconButton(
+                                    onClick = { engine.liveClient.clearError() },
+                                    modifier = Modifier.size(30.dp)
+                                ) {
+                                    Icon(Icons.Default.Close, contentDescription = "Dismiss", modifier = Modifier.size(15.dp))
+                                }
+                            } else {
+                                TextButton(onClick = { engine.liveClient.disconnect() }) {
+                                    Text("Stop", fontSize = 12.sp, color = HoloCyan)
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Pending Attachments Strip above Input Bar
+                PendingAttachmentsStrip(
+                    attachments = pendingAttachments,
+                    isDark = settings.isDarkTheme,
+                    onRemove = { removeId ->
+                        pendingAttachments = pendingAttachments.filterNot { it.id == removeId }
+                    }
+                )
+
+                // ChatGPT-Inspired Rounded Liquid Glass Chat Input (stays visible above keyboard via imePadding)
                 LiquidGlassPanel(
                     shape = RoundedCornerShape(28.dp),
                     isDark = settings.isDarkTheme,
                     elevated = true,
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 14.dp, vertical = 10.dp)
+                        .padding(horizontal = 12.dp, vertical = 8.dp)
+                        .animateContentSize()
                 ) {
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(horizontal = 8.dp, vertical = 4.dp),
-                        verticalAlignment = Alignment.CenterVertically
+                            .padding(horizontal = 6.dp, vertical = 4.dp),
+                        verticalAlignment = Alignment.Bottom
                     ) {
+                        // + Attachment Button (Camera / Photos / Documents)
+                        IconButton(
+                            onClick = { showAttachmentSheet = true },
+                            modifier = Modifier
+                                .size(48.dp)
+                                .testTag("chat_attach_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.AddCircleOutline,
+                                contentDescription = "Attach image or document",
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.size(22.dp)
+                            )
+                        }
+
                         TextField(
                             value = inputText,
                             onValueChange = { inputText = it },
@@ -431,7 +539,13 @@ fun ChatScreen(
                                     fontSize = 15.sp
                                 )
                             },
-                            maxLines = 4,
+                            singleLine = false,
+                            minLines = 1,
+                            maxLines = 6,
+                            keyboardOptions = KeyboardOptions(
+                                capitalization = KeyboardCapitalization.Sentences,
+                                imeAction = ImeAction.Default
+                            ),
                             colors = TextFieldDefaults.colors(
                                 focusedContainerColor = Color.Transparent,
                                 unfocusedContainerColor = Color.Transparent,
@@ -449,7 +563,7 @@ fun ChatScreen(
                         IconButton(
                             onClick = { forceWebSearch = !forceWebSearch },
                             modifier = Modifier
-                                .size(42.dp)
+                                .size(44.dp)
                                 .testTag("chat_web_search_toggle")
                         ) {
                             Icon(
@@ -488,9 +602,10 @@ fun ChatScreen(
                                 shape = CircleShape,
                                 color = MaterialTheme.colorScheme.primary,
                                 modifier = Modifier
-                                    .size(44.dp)
+                                    .size(48.dp)
                                     .clip(CircleShape)
                                     .clickable { engine.cancelGeneration() }
+                                    .testTag("chat_stop_button")
                             ) {
                                 Box(contentAlignment = Alignment.Center) {
                                     Icon(
@@ -502,19 +617,22 @@ fun ChatScreen(
                                 }
                             }
                         } else {
-                            val canSend = inputText.isNotBlank()
+                            val canSend = inputText.isNotBlank() || pendingAttachments.isNotEmpty()
                             Surface(
                                 shape = CircleShape,
                                 color = if (canSend) MaterialTheme.colorScheme.primary else Color.White.copy(alpha = 0.08f),
                                 modifier = Modifier
-                                    .size(44.dp)
+                                    .size(48.dp)
                                     .clip(CircleShape)
                                     .clickable(enabled = canSend) {
                                         val query = inputText
+                                        val attached = pendingAttachments
                                         val searchActive = forceWebSearch
                                         inputText = ""
+                                        pendingAttachments = emptyList()
                                         engine.processUserInput(
                                             input = query,
+                                            attachments = attached,
                                             isVoiceInput = false,
                                             forceWebSearch = searchActive
                                         )
@@ -535,6 +653,67 @@ fun ChatScreen(
                 }
             }
         }
+    }
+
+    // Attachment Picker ModalBottomSheet
+    if (showAttachmentSheet) {
+        ModalBottomSheet(
+            onDismissRequest = { showAttachmentSheet = false },
+            containerColor = if (settings.isDarkTheme) Color(0xFF0E1529) else MaterialTheme.colorScheme.surface
+        ) {
+            AttachmentOptionsSheetContent(
+                onCameraClick = {
+                    showAttachmentSheet = false
+                    if (ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
+                        launchCameraCapture()
+                    } else {
+                        cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
+                    }
+                },
+                onGalleryClick = {
+                    showAttachmentSheet = false
+                    photoPickerLauncher.launch(
+                        PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                    )
+                },
+                onDocumentClick = {
+                    showAttachmentSheet = false
+                    documentPickerLauncher.launch(
+                        arrayOf("application/pdf", "text/*", "application/json", "application/xml")
+                    )
+                }
+            )
+        }
+    }
+
+    // Edit User Message & Regenerate Dialog
+    editMessageTarget?.let { target ->
+        AlertDialog(
+            onDismissRequest = { editMessageTarget = null },
+            title = { Text("Edit Message") },
+            text = {
+                OutlinedTextField(
+                    value = editMessageText,
+                    onValueChange = { editMessageText = it },
+                    minLines = 2,
+                    maxLines = 6,
+                    label = { Text("Message") },
+                    modifier = Modifier.fillMaxWidth()
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        val updated = editMessageText
+                        editMessageTarget = null
+                        engine.editUserMessageAndRegenerate(target, updated, forceWebSearch)
+                    }
+                ) { Text("Save & Regenerate") }
+            },
+            dismissButton = {
+                TextButton(onClick = { editMessageTarget = null }) { Text("Cancel") }
+            }
+        )
     }
 
     // Rename Conversation Dialog
@@ -564,6 +743,49 @@ fun ChatScreen(
         )
     }
 
+    // Move to Folder Dialog
+    folderTarget?.let { target ->
+        AlertDialog(
+            onDismissRequest = { folderTarget = null },
+            title = { Text("Move to Folder") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    val chipScroll = rememberScrollState()
+                    Row(
+                        modifier = Modifier.horizontalScroll(chipScroll),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        availableFolders.forEach { folder ->
+                            FilterChip(
+                                selected = customFolderText.equals(folder, ignoreCase = true),
+                                onClick = { customFolderText = folder },
+                                label = { Text(folder, fontSize = 12.sp) }
+                            )
+                        }
+                    }
+                    OutlinedTextField(
+                        value = customFolderText,
+                        onValueChange = { customFolderText = it },
+                        singleLine = true,
+                        label = { Text("Folder name (or create new)") },
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+            },
+            confirmButton = {
+                Button(onClick = {
+                    scope.launch {
+                        engine.memoryRepository.moveConversationToFolder(target.id, customFolderText)
+                        folderTarget = null
+                    }
+                }) { Text("Move") }
+            },
+            dismissButton = {
+                TextButton(onClick = { folderTarget = null }) { Text("Cancel") }
+            }
+        )
+    }
+
     // Delete Conversation Dialog
     deleteTarget?.let { target ->
         AlertDialog(
@@ -585,123 +807,5 @@ fun ChatScreen(
                 TextButton(onClick = { deleteTarget = null }) { Text("Cancel") }
             }
         )
-    }
-}
-
-@Composable
-private fun ChatMessageItem(
-    message: ChatMessage,
-    isDark: Boolean,
-    isStreaming: Boolean = false,
-    isSpeaking: Boolean,
-    onSpeak: () -> Unit,
-    onRegenerate: () -> Unit
-) {
-    val isUser = message.sender == MessageSender.USER
-    val clipboard = LocalClipboardManager.current
-    var copied by remember { mutableStateOf(false) }
-
-    LaunchedEffect(copied) {
-        if (copied) {
-            delay(1500)
-            copied = false
-        }
-    }
-
-    Column(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalAlignment = if (isUser) Alignment.End else Alignment.Start
-    ) {
-        if (isUser) {
-            Surface(
-                shape = RoundedCornerShape(22.dp, 22.dp, 6.dp, 22.dp),
-                color = MaterialTheme.colorScheme.primary.copy(alpha = 0.22f),
-                border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.35f)),
-                modifier = Modifier.widthIn(max = 320.dp)
-            ) {
-                Text(
-                    text = message.text,
-                    style = MaterialTheme.typography.bodyLarge,
-                    color = MaterialTheme.colorScheme.onSurface,
-                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 11.dp)
-                )
-            }
-        } else {
-            LiquidGlassPanel(
-                shape = RoundedCornerShape(22.dp, 22.dp, 22.dp, 6.dp),
-                isDark = isDark,
-                modifier = Modifier.fillMaxWidth(0.94f)
-            ) {
-                Column(modifier = Modifier.padding(16.dp)) {
-                    if (message.isError) {
-                        Text(
-                            text = "Error: ${message.text}",
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = StatusError
-                        )
-                    } else {
-                        MarkdownText(
-                            markdown = message.text,
-                            textColor = MaterialTheme.colorScheme.onSurface,
-                            isDark = isDark
-                        )
-                        GroundingSourcesSection(
-                            sources = message.groundingSources,
-                            searchEntryPointHtml = message.searchEntryPointHtml,
-                            isDark = isDark
-                        )
-                    }
-
-                    if (!isStreaming) {
-                        Spacer(modifier = Modifier.height(8.dp))
-                        Row(
-                            horizontalArrangement = Arrangement.spacedBy(4.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            IconButton(
-                                onClick = {
-                                    clipboard.setText(AnnotatedString(message.text))
-                                    copied = true
-                                },
-                                modifier = Modifier.size(36.dp)
-                            ) {
-                                Icon(
-                                    imageVector = if (copied) Icons.Default.Check else Icons.Default.ContentCopy,
-                                    contentDescription = "Copy response",
-                                    tint = if (copied) Color(0xFF4ADE80) else MaterialTheme.colorScheme.onSurfaceVariant,
-                                    modifier = Modifier.size(16.dp)
-                                )
-                            }
-
-                            if (!message.isError) {
-                                IconButton(
-                                    onClick = onSpeak,
-                                    modifier = Modifier.size(36.dp)
-                                ) {
-                                    Icon(
-                                        imageVector = if (isSpeaking) Icons.Default.Stop else Icons.AutoMirrored.Filled.VolumeUp,
-                                        contentDescription = "Read aloud",
-                                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        modifier = Modifier.size(17.dp)
-                                    )
-                                }
-                            }
-
-                            IconButton(
-                                onClick = onRegenerate,
-                                modifier = Modifier.size(36.dp)
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Default.Refresh,
-                                    contentDescription = "Regenerate response",
-                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    modifier = Modifier.size(17.dp)
-                                )
-                            }
-                        }
-                    }
-                }
-            }
-        }
     }
 }

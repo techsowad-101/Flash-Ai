@@ -2,16 +2,22 @@ package com.flash.assistant
 
 import com.flash.assistant.core.ai.GeminiBrain
 import com.flash.assistant.core.ai.IntentParser
+import com.flash.assistant.core.attachments.AttachmentHelper
 import com.flash.assistant.core.brand.AssistantBrand
 import com.flash.assistant.core.data.AppLanguage
 import com.flash.assistant.core.data.ChatTaskMode
 import com.flash.assistant.core.data.ResponseStyle
 import com.flash.assistant.core.data.UserSettings
+import com.flash.assistant.core.firebase.FirebaseInitStatus
 import com.flash.assistant.core.flavor.BuildFlavor
 import com.flash.assistant.core.flavor.FlavorConfig
+import com.flash.assistant.core.memory.ConversationFolders
 import com.flash.assistant.core.personality.Personality
 import com.flash.assistant.core.phone.PhoneAction
+import com.flash.assistant.core.voice.GeminiLiveClient
 import com.flash.assistant.core.voice.VoiceConfig
+import com.flash.assistant.ui.components.MarkdownBlock
+import com.flash.assistant.ui.components.parseMarkdownBlocks
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -50,20 +56,17 @@ class FlashAiTest {
     fun testAllTenPersonalitiesPresentAndSafe() {
         assertEquals(10, Personality.entries.size)
 
-        // Verify GF_MODE is a friendly, supportive, non-romantic companion
         val gfMode = Personality.GF_MODE
         assertEquals("Supportive Companion", gfMode.displayName)
         assertTrue(gfMode.systemPrompt.contains("non-romantic", ignoreCase = true))
         assertTrue(gfMode.systemPrompt.contains("supportive", ignoreCase = true))
 
-        // Verify default Flash personality
         assertEquals(Personality.FLASH, Personality.DEFAULT)
         assertTrue(Personality.FLASH.systemPrompt.contains("Charon", ignoreCase = true))
     }
 
     @Test
     fun testIntentParserEnglishAndBengaliPhoneActions() {
-        // Flashlight (English + Bengali + Banglish)
         val flashOn = IntentParser.parse("turn on flashlight")
         assertTrue(flashOn is PhoneAction.ToggleFlashlight && flashOn.enable)
 
@@ -73,35 +76,28 @@ class FlashAiTest {
         val flashOff = IntentParser.parse("turn off flashlight")
         assertTrue(flashOff is PhoneAction.ToggleFlashlight && !flashOff.enable)
 
-        // Navigation
         assertEquals(PhoneAction.NavigateBack, IntentParser.parse("go back"))
         assertEquals(PhoneAction.NavigateHome, IntentParser.parse("go home"))
         assertEquals(PhoneAction.NavigateRecents, IntentParser.parse("recent apps"))
 
-        // Screen Reading (English + Bengali)
         assertEquals(PhoneAction.ReadScreen, IntentParser.parse("read screen"))
         assertEquals(PhoneAction.ReadScreen, IntentParser.parse("স্ক্রিন পড়ো"))
 
-        // Battery (English + Bengali)
         assertEquals(PhoneAction.CheckBattery, IntentParser.parse("check battery"))
         assertEquals(PhoneAction.CheckBattery, IntentParser.parse("ব্যাটারি কত"))
 
-        // Volume
         val volUp = IntentParser.parse("volume up")
         assertTrue(volUp is PhoneAction.AdjustVolume && volUp.delta == 1)
 
-        // App Launch & Search
         val openYt = IntentParser.parse("open youtube")
         assertTrue(openYt is PhoneAction.OpenApp && openYt.appName.equals("youtube", ignoreCase = true))
 
         val searchApp = IntentParser.parse("search apps camera")
         assertTrue(searchApp is PhoneAction.SearchApps && searchApp.query.equals("camera", ignoreCase = true))
 
-        // Contacts Search
         val searchContacts = IntentParser.parse("find contact Rahim")
         assertTrue(searchContacts is PhoneAction.SearchContacts && searchContacts.query.equals("Rahim", ignoreCase = true))
 
-        // Call, SMS, WhatsApp
         assertTrue(IntentParser.parse("call Dad 9988776655") is PhoneAction.InitiateCall)
         assertTrue(IntentParser.parse("send sms to 9876543210 Hello there") is PhoneAction.PrepareSms)
         assertTrue(IntentParser.parse("send whatsapp to Rahul See you tomorrow") is PhoneAction.PrepareWhatsApp)
@@ -148,5 +144,83 @@ class FlashAiTest {
         assertEquals(2, BuildFlavor.entries.size)
         assertTrue(FlavorConfig.requiresSensitiveActionConfirmation)
         assertTrue(FlavorConfig.requiresSocialMediaConfirmation)
+    }
+
+    @Test
+    fun testMarkdownTableListAndQuoteParsing() {
+        val sample = """
+            # Comparison
+            > Useful summary note
+            1. First step
+            2. Second step
+
+            | Model | Speed | Notes |
+            | :--- | :---: | ---: |
+            | Flash | Fast | Great |
+            | Lite | Ultra | Quick |
+
+            ```kotlin
+            val x = 1
+            ```
+        """.trimIndent()
+
+        val blocks = parseMarkdownBlocks(sample)
+        assertTrue(blocks.any { it is MarkdownBlock.Heading && it.level == 1 && it.text == "Comparison" })
+        assertTrue(blocks.any { it is MarkdownBlock.Quote && it.text == "Useful summary note" })
+        assertTrue(blocks.any { it is MarkdownBlock.NumberedItem && it.number == "1" && it.text == "First step" })
+
+        val table = blocks.filterIsInstance<MarkdownBlock.TableBlock>().firstOrNull()
+        assertNotNull(table)
+        assertEquals(listOf("Model", "Speed", "Notes"), table?.headers)
+        assertEquals(2, table?.rows?.size)
+        assertEquals(listOf("Flash", "Fast", "Great"), table?.rows?.first())
+
+        val code = blocks.filterIsInstance<MarkdownBlock.CodeBlock>().firstOrNull()
+        assertNotNull(code)
+        assertEquals("kotlin", code?.language)
+        assertEquals("val x = 1", code?.code)
+    }
+
+    @Test
+    fun testAttachmentHelperSupportAndFormatting() {
+        assertTrue(AttachmentHelper.isSupportedDocument("application/pdf", "notes.pdf"))
+        assertTrue(AttachmentHelper.isSupportedDocument("text/plain", "readme.txt"))
+        assertTrue(AttachmentHelper.isSupportedDocument("application/octet-stream", "MainActivity.kt"))
+        assertFalse(AttachmentHelper.isSupportedDocument("application/zip", "archive.zip"))
+
+        assertEquals("application/pdf", AttachmentHelper.inferMimeType("report.pdf"))
+        assertEquals("image/jpeg", AttachmentHelper.inferMimeType("photo.jpg"))
+        assertEquals("512 B", AttachmentHelper.formatFileSize(512))
+        assertEquals("2.0 KB", AttachmentHelper.formatFileSize(2048))
+        assertEquals(18L * 1024L * 1024L, AttachmentHelper.MAX_ATTACHMENT_BYTES)
+    }
+
+    @Test
+    fun testFirebaseInitStatusAndLiveErrorMapping() {
+        assertFalse(FirebaseInitStatus().isReadyForAi)
+        assertFalse(FirebaseInitStatus(isFirebaseInitialized = true, isAppCheckConfigured = false).isReadyForAi)
+        assertTrue(FirebaseInitStatus(isFirebaseInitialized = true, isAppCheckConfigured = true).isReadyForAi)
+        assertFalse(
+            FirebaseInitStatus(
+                isFirebaseInitialized = true,
+                isAppCheckConfigured = true,
+                errorMessage = "Init error"
+            ).isReadyForAi
+        )
+
+        val fbMsg = GeminiLiveClient.mapLiveErrorMessage(
+            IllegalStateException("Default FirebaseApp is not initialized in this process com.flash.assistant")
+        )
+        assertTrue(fbMsg.contains("Retry", ignoreCase = true))
+        assertTrue(fbMsg.contains("Firebase", ignoreCase = true))
+
+        val appCheckMsg = GeminiLiveClient.mapLiveErrorMessage(IllegalStateException("HTTP 403 App Check token rejected"))
+        assertTrue(appCheckMsg.contains("App Check", ignoreCase = true))
+
+        val netMsg = GeminiLiveClient.mapLiveErrorMessage(IllegalStateException("Unable to resolve host"))
+        assertTrue(netMsg.contains("Network", ignoreCase = true))
+
+        assertTrue(ConversationFolders.PRESET_FOLDERS.contains("Work"))
+        assertTrue(ConversationFolders.PRESET_FOLDERS.contains("Coding"))
     }
 }

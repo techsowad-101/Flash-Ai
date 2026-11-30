@@ -7,17 +7,21 @@ import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.isImeVisible
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -28,8 +32,10 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Send
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.Mic
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -62,6 +68,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.flash.assistant.core.ai.AssistantEngine
 import com.flash.assistant.core.brand.AssistantBrand
 import com.flash.assistant.core.data.AppLanguage
+import com.flash.assistant.core.firebase.FirebaseInitManager
 import com.flash.assistant.core.voice.LiveClientState
 import com.flash.assistant.ui.components.LiquidGlassBackdrop
 import com.flash.assistant.ui.components.LiquidGlassOrb
@@ -71,6 +78,7 @@ import com.flash.assistant.ui.components.toOrbState
 import com.flash.assistant.ui.theme.HoloCyan
 import com.flash.assistant.ui.theme.StatusError
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun HomeScreen(
     engine: AssistantEngine,
@@ -78,6 +86,7 @@ fun HomeScreen(
 ) {
     val context = LocalContext.current
     val haptics = LocalHapticFeedback.current
+    val isImeVisible = WindowInsets.isImeVisible
 
     val liveState by engine.liveClient.state.collectAsStateWithLifecycle()
     val amplitude by engine.liveClient.amplitude.collectAsStateWithLifecycle()
@@ -87,6 +96,7 @@ fun HomeScreen(
     val lastEngineError by engine.lastError.collectAsStateWithLifecycle()
     val isProcessing by engine.isProcessing.collectAsStateWithLifecycle()
     val settings by engine.memoryRepository.settings.collectAsStateWithLifecycle()
+    val firebaseStatus by FirebaseInitManager.status.collectAsStateWithLifecycle()
 
     var quickInput by remember { mutableStateOf("") }
     var permissionDeniedPermanently by remember { mutableStateOf(false) }
@@ -143,17 +153,17 @@ fun HomeScreen(
         else -> if (settings.appLanguage == AppLanguage.BENGALI) "কথা বলতে ট্যাপ করুন" else "Tap orb to speak"
     }
 
-    val displayError = voiceError ?: lastEngineError
+    val displayError = voiceError ?: lastEngineError ?: firebaseStatus.errorMessage
 
     LiquidGlassBackdrop(isDark = settings.isDarkTheme) {
         Column(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(horizontal = 20.dp, vertical = 14.dp)
+                .padding(horizontal = 20.dp, vertical = 12.dp)
                 .testTag("home_screen"),
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
-            // Minimal Liquid Glass Header (no "Free" labels, no model badges)
+            // Minimal Liquid Glass Header
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -169,7 +179,6 @@ fun HomeScreen(
                     letterSpacing = 0.5.sp
                 )
 
-                // Clean Language Quick Toggle Pill (Auto / EN / বাংলা)
                 LiquidGlassPill(
                     isDark = settings.isDarkTheme,
                     modifier = Modifier.clickable {
@@ -195,11 +204,11 @@ fun HomeScreen(
                 }
             }
 
-            // Floating Live Transcript / Latest Response Glass Pill (inspired by reference screenshot)
+            // Floating Live Transcript / Latest Response Glass Pill
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .weight(0.28f),
+                    .weight(if (isImeVisible) 0.45f else 0.28f),
                 contentAlignment = Alignment.Center
             ) {
                 val captionText = when {
@@ -226,7 +235,7 @@ fun HomeScreen(
                                 text = text,
                                 style = MaterialTheme.typography.bodyMedium,
                                 color = MaterialTheme.colorScheme.onSurface,
-                                maxLines = 4,
+                                maxLines = if (isImeVisible) 3 else 4,
                                 overflow = TextOverflow.Ellipsis,
                                 modifier = Modifier
                                     .padding(horizontal = 16.dp, vertical = 11.dp)
@@ -237,9 +246,9 @@ fun HomeScreen(
                 }
             }
 
-            // Centered Reference AI Orb
+            // Centered AI Orb (scales cleanly when keyboard is open so input stays visible)
             Box(
-                modifier = Modifier.weight(0.44f),
+                modifier = Modifier.weight(if (isImeVisible) 0.55f else 0.44f),
                 contentAlignment = Alignment.Center
             ) {
                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
@@ -247,30 +256,31 @@ fun HomeScreen(
                         orbState = effectiveOrbState,
                         amplitude = amplitude,
                         isReducedMotion = settings.isReducedMotion,
-                        orbSize = 236.dp,
+                        orbSize = if (isImeVisible) 118.dp else 236.dp,
                         onClick = { triggerVoiceSession() }
                     )
 
-                    Spacer(modifier = Modifier.height(10.dp))
-
-                    Text(
-                        text = stateLabel,
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = if (liveState == LiveClientState.ERROR) StatusError else MaterialTheme.colorScheme.onSurfaceVariant,
-                        fontWeight = FontWeight.Medium,
-                        textAlign = TextAlign.Center
-                    )
+                    if (!isImeVisible) {
+                        Spacer(modifier = Modifier.height(10.dp))
+                        Text(
+                            text = stateLabel,
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = if (liveState == LiveClientState.ERROR) StatusError else MaterialTheme.colorScheme.onSurfaceVariant,
+                            fontWeight = FontWeight.Medium,
+                            textAlign = TextAlign.Center
+                        )
+                    }
                 }
             }
 
-            // Error / Permission Prompt Area (transparent error handling, never silent)
+            // Error / Permission Prompt Area with Retry option (never silent)
             if (!displayError.isNullOrBlank() || permissionDeniedPermanently) {
                 LiquidGlassPanel(
                     shape = RoundedCornerShape(16.dp),
                     isDark = settings.isDarkTheme,
                     modifier = Modifier
                         .fillMaxWidth()
-                        .widthIn(max = 520.dp)
+                        .widthIn(max = 560.dp)
                         .padding(bottom = 10.dp)
                 ) {
                     Row(
@@ -290,8 +300,8 @@ fun HomeScreen(
                             color = StatusError,
                             modifier = Modifier.weight(1f)
                         )
+                        Spacer(modifier = Modifier.width(8.dp))
                         if (permissionDeniedPermanently) {
-                            Spacer(modifier = Modifier.width(8.dp))
                             Button(
                                 onClick = {
                                     val intent = Intent(
@@ -305,14 +315,40 @@ fun HomeScreen(
                             ) {
                                 Text("Grant", fontSize = 12.sp)
                             }
+                        } else {
+                            Button(
+                                onClick = { engine.retryVoiceConnection() },
+                                colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.primary),
+                                shape = RoundedCornerShape(10.dp),
+                                modifier = Modifier.testTag("voice_retry_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Refresh,
+                                    contentDescription = "Retry",
+                                    modifier = Modifier.size(15.dp)
+                                )
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text("Retry", fontSize = 12.sp)
+                            }
+                            IconButton(
+                                onClick = { engine.clearError() },
+                                modifier = Modifier.size(32.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Close,
+                                    contentDescription = "Dismiss error",
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                            }
                         }
                     }
                 }
-            } else {
+            } else if (!isImeVisible) {
                 Spacer(modifier = Modifier.weight(0.06f))
             }
 
-            // Clean Rounded Liquid Glass Input + Voice Button
+            // Rounded Multiline Liquid Glass Input + Voice Button
             LiquidGlassPanel(
                 shape = RoundedCornerShape(28.dp),
                 isDark = settings.isDarkTheme,
@@ -320,12 +356,13 @@ fun HomeScreen(
                 modifier = Modifier
                     .fillMaxWidth()
                     .widthIn(max = 600.dp)
+                    .animateContentSize()
             ) {
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(horizontal = 8.dp, vertical = 4.dp),
-                    verticalAlignment = Alignment.CenterVertically
+                    verticalAlignment = Alignment.Bottom
                 ) {
                     TextField(
                         value = quickInput,
@@ -345,7 +382,9 @@ fun HomeScreen(
                             focusedTextColor = MaterialTheme.colorScheme.onSurface,
                             unfocusedTextColor = MaterialTheme.colorScheme.onSurface
                         ),
-                        singleLine = true,
+                        singleLine = false,
+                        minLines = 1,
+                        maxLines = 4,
                         modifier = Modifier
                             .weight(1f)
                             .testTag("home_input_field")
@@ -357,6 +396,7 @@ fun HomeScreen(
                                 val text = quickInput
                                 quickInput = ""
                                 engine.processUserInput(text, isVoiceInput = false)
+                                onOpenChat()
                             },
                             modifier = Modifier
                                 .size(48.dp)

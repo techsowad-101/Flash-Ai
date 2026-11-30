@@ -1,9 +1,13 @@
 package com.flash.assistant.core.ai
 
+import android.content.Context
 import android.util.Log
+import com.flash.assistant.core.attachments.AttachmentHelper
+import com.flash.assistant.core.attachments.ChatAttachment
 import com.flash.assistant.core.data.AppLanguage
 import com.flash.assistant.core.data.ChatTaskMode
 import com.flash.assistant.core.data.UserSettings
+import com.flash.assistant.core.firebase.FirebaseInitManager
 import com.flash.assistant.core.memory.ChatMessage
 import com.flash.assistant.core.memory.GroundingSource
 import com.flash.assistant.core.memory.MemoryFact
@@ -37,11 +41,10 @@ data class StreamChunkResult(
 
 /**
  * Gemini AI Brain backed by Firebase AI Logic (`Firebase.ai`).
- * - Supports task-based routing (`gemini-3.8-flash` for general/deep reasoning, `gemini-3.1-flash-lite` for fast tasks).
- * - Integrates Grounding with Google Search (`Tool.googleSearch()`) for up-to-date answers and verifiable citations.
- * - Maintains multi-turn conversation history, Bengali/Banglish/English fluency, memory, and device control.
+ * - Supports multimodal input (images, PDFs, code/text documents), task-based routing,
+ *   Google Search Grounding (`Tool.googleSearch()`), multi-turn memory, and Bengali/English fluency.
  */
-class GeminiBrain {
+class GeminiBrain(private val context: Context? = null) {
 
     companion object {
         private const val TAG = "GeminiBrain"
@@ -60,6 +63,7 @@ class GeminiBrain {
     }
 
     private val fastModel by lazy {
+        context?.let { FirebaseInitManager.ensureFirebaseInitialized(it) }
         Firebase.ai(backend = GenerativeBackend.googleAI()).generativeModel(
             modelName = FAST_MODEL,
             generationConfig = generationConfig {
@@ -144,7 +148,7 @@ class GeminiBrain {
                 - CALL|<contactNameOrNumber>
                 - SMS|<contactNameOrNumber>|<messageBody>
                 - WHATSAPP|<contactNameOrNumber>|<messageBody>
-                Only emit a [[PHONE_ACTION:...]] tag when the user clearly requests an Android phone action. For normal questions, coding, math, web lookups, or conversation, answer normally with clean Markdown formatting.
+                Only emit a [[PHONE_ACTION:...]] tag when the user clearly requests an Android phone action. For normal questions, coding, math, image/document analysis, web lookups, or conversation, answer normally with clean Markdown formatting (including Markdown tables when comparing data).
             """.trimIndent())
         }
 
@@ -153,28 +157,75 @@ class GeminiBrain {
 
     private fun buildHistory(messages: List<ChatMessage>, limit: Int): List<Content> {
         return messages
-            .filter { !it.isError && it.text.isNotBlank() && it.sender != MessageSender.SYSTEM }
+            .filter { !it.isError && (it.text.isNotBlank() || it.attachments.isNotEmpty()) && it.sender != MessageSender.SYSTEM }
             .takeLast(limit)
             .map { msg ->
                 val role = if (msg.sender == MessageSender.USER) "user" else "model"
-                content(role) { text(msg.text) }
+                val attachmentNote = if (msg.attachments.isNotEmpty()) {
+                    val names = msg.attachments.joinToString(", ") { it.name }
+                    "\n[Previously attached: $names]"
+                } else ""
+                content(role) { text(msg.text + attachmentNote) }
             }
     }
 
+    private fun buildUserTurnContent(
+        userPrompt: String,
+        attachments: List<ChatAttachment>
+    ): Content {
+        return content("user") {
+            attachments.forEach { att ->
+                if (att.isImage) {
+                    val bmp = AttachmentHelper.decodeBitmapForAi(att.localPath)
+                    if (bmp != null) {
+                        image(bmp)
+                    }
+                } else if (AttachmentHelper.isTextLikeDocument(att.mimeType, att.name)) {
+                    val docText = AttachmentHelper.readTextContent(att.localPath)
+                    if (!docText.isNullOrBlank()) {
+                        text("Attached Document (${att.name}):\n```\n$docText\n```")
+                    }
+                } else {
+                    val bytes = AttachmentHelper.readBytes(att.localPath)
+                    if (bytes != null) {
+                        inlineData(bytes, att.mimeType)
+                    }
+                }
+            }
+            val effectivePrompt = userPrompt.ifBlank {
+                if (attachments.any { it.isImage }) {
+                    "Analyze the attached image(s) clearly and helpfully."
+                } else {
+                    "Summarize and analyze the attached document(s) clearly."
+                }
+            }
+            text(effectivePrompt)
+        }
+    }
+
     /**
-     * Streams response chunks + Google Search Grounding metadata from Gemini using multi-turn conversation history.
+     * Streams response chunks + Google Search Grounding metadata from Gemini using multi-turn conversation history
+     * and optional multimodal image/document attachments.
      */
     fun streamResponse(
         userPrompt: String,
         historyMessages: List<ChatMessage>,
         settings: UserSettings,
         memories: List<MemoryFact>,
-        forceWebSearch: Boolean = false
+        forceWebSearch: Boolean = false,
+        attachments: List<ChatAttachment> = emptyList()
     ): Flow<StreamChunkResult> = flow {
+        context?.let { ctx ->
+            FirebaseInitManager.verifyReadyForAi(ctx).getOrElse { err ->
+                throw IllegalStateException(err.message ?: "Firebase is not initialized.")
+            }
+        }
+
         val useWebSearch = shouldUseWebSearch(userPrompt, forceWebSearch, settings)
+        val hasAttachments = attachments.isNotEmpty()
 
         val selectedModel = when {
-            useWebSearch -> GENERAL_MODEL
+            useWebSearch || hasAttachments -> GENERAL_MODEL
             else -> settings.chatTaskMode.modelName
         }
 
@@ -200,6 +251,7 @@ class GeminiBrain {
 
         val history = buildHistory(historyMessages, settings.contextWindowSize)
         val chat = model.startChat(history = history)
+        val turnContent = buildUserTurnContent(userPrompt, attachments)
 
         val accumulated = StringBuilder()
         val collectedSources = LinkedHashMap<String, GroundingSource>()
@@ -208,7 +260,7 @@ class GeminiBrain {
         try {
             withTimeout(TIMEOUT_MS) {
                 if (settings.streamResponses) {
-                    chat.sendMessageStream(userPrompt).collect { chunk ->
+                    chat.sendMessageStream(turnContent).collect { chunk ->
                         val delta = chunk.text.orEmpty()
                         if (delta.isNotEmpty()) {
                             accumulated.append(delta)
@@ -245,7 +297,7 @@ class GeminiBrain {
                         }
                     }
                 } else {
-                    val response = chat.sendMessage(userPrompt)
+                    val response = chat.sendMessage(turnContent)
                     val fullText = response.text.orEmpty()
                     if (fullText.isNotEmpty()) {
                         accumulated.append(fullText)
@@ -296,12 +348,17 @@ class GeminiBrain {
 
     /**
      * Transcribes and understands raw audio bytes via Gemini multimodal audio input
-     * (used as fallback when SpeechRecognizer is unavailable on device/emulator).
+     * (used only when classic SpeechRecognizer is selected in Settings).
      */
     suspend fun transcribeAudioBytes(
         wavBytes: ByteArray,
         language: AppLanguage
     ): String {
+        context?.let { ctx ->
+            FirebaseInitManager.verifyReadyForAi(ctx).getOrElse { err ->
+                throw IllegalStateException(err.message ?: "Firebase is not initialized.")
+            }
+        }
         val model = Firebase.ai(backend = GenerativeBackend.googleAI()).generativeModel(modelName = GENERAL_MODEL)
         val langHint = when (language) {
             AppLanguage.BENGALI -> "The user is speaking in Bengali (বাংলা). Transcribe accurately in Bengali script."
@@ -327,11 +384,10 @@ class GeminiBrain {
         }
     }
 
-    /**
-     * Generates a short 2-5 word title for a conversation using fast flash-lite model.
-     */
     suspend fun generateTitle(firstUserMessage: String, firstResponse: String): String? {
+        if (firstUserMessage.isBlank()) return null
         return try {
+            context?.let { FirebaseInitManager.ensureFirebaseInitialized(it) }
             withTimeout(15_000L) {
                 val resp = fastModel.generateContent(
                     "Generate a short 2 to 5 word title (no quotes, no markdown) summarizing this user request: \"$firstUserMessage\""
@@ -346,12 +402,10 @@ class GeminiBrain {
         }
     }
 
-    /**
-     * Extracts a concise personal memory fact using fast flash-lite model.
-     */
     suspend fun extractMemoryCandidate(userMessage: String): Pair<String, String>? {
         if (userMessage.length < 12) return null
         return try {
+            context?.let { FirebaseInitManager.ensureFirebaseInitialized(it) }
             withTimeout(15_000L) {
                 val resp = fastModel.generateContent(
                     """
@@ -378,12 +432,15 @@ class GeminiBrain {
         }
     }
 
-    /**
-     * Live diagnostics check for Settings > API & Service Status.
-     */
     suspend fun runDiagnostics(): DiagnosticsResult {
         val start = System.currentTimeMillis()
         return try {
+            context?.let { ctx ->
+                FirebaseInitManager.verifyReadyForAi(ctx).getOrElse { err ->
+                    val elapsed = System.currentTimeMillis() - start
+                    return DiagnosticsResult(false, elapsed, err.message ?: "Firebase not initialized.")
+                }
+            }
             withTimeout(20_000L) {
                 val resp = fastModel.generateContent("Reply with OK.")
                 val elapsed = System.currentTimeMillis() - start

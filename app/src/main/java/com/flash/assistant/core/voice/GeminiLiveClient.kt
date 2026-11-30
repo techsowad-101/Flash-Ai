@@ -7,6 +7,8 @@ import android.content.pm.PackageManager
 import android.media.AudioFormat
 import android.media.AudioRecord
 import android.media.MediaRecorder
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -21,6 +23,7 @@ import androidx.core.content.ContextCompat
 import com.flash.assistant.core.ai.GeminiBrain
 import com.flash.assistant.core.data.AppLanguage
 import com.flash.assistant.core.data.UserSettings
+import com.flash.assistant.core.firebase.FirebaseInitManager
 import com.flash.assistant.core.memory.MemoryFact
 import com.flash.assistant.core.phone.PhoneAction
 import com.flash.assistant.core.phone.PhoneController
@@ -55,6 +58,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
@@ -89,9 +93,10 @@ sealed class LiveEvent {
  * Full-duplex Voice Engine for Flash AI:
  * 1. Primary Real-Time Voice: Bidirectional **Gemini Live API** (`gemini-3.1-flash-live-preview`)
  *    via `Firebase.ai.liveModel(...).connect()` + `startAudioConversation(...)` with male `Charon`
- *    voice, live transcriptions, barge-in interruptions, and Android phone tool calling.
- * 2. Classic Voice & Chat TTS Fallback: `SpeechRecognizer` / `AudioRecord` + `TextToSpeech`
- *    masculine voice profile when Live API is disabled in settings or unreachable.
+ *    voice, live transcriptions, barge-in interruptions, Bengali/English support, and device tools.
+ *    Never silently switches to standard voice when Live API fails; surfaces real errors + Retry.
+ * 2. Classic Voice Mode: Used ONLY when explicitly chosen in Settings (`enableGeminiLiveVoice = false`)
+ *    plus `speakText()` for Read-Aloud on text chat messages.
  */
 @OptIn(PublicPreviewAPI::class)
 class GeminiLiveClient(
@@ -104,6 +109,29 @@ class GeminiLiveClient(
     companion object {
         private const val TAG = "FlashVoiceEngine"
         private const val SAMPLE_RATE_IN = 16000
+        private const val LIVE_CONNECT_TIMEOUT_MS = 20_000L
+
+        fun mapLiveErrorMessage(throwable: Throwable?): String {
+            val raw = throwable?.localizedMessage.orEmpty()
+            val lower = raw.lowercase()
+            return when {
+                lower.contains("firebaseapp") || lower.contains("not initialized") ->
+                    "Firebase is not initialized yet. Tap Retry to initialize and connect."
+                lower.contains("403") || lower.contains("app check") || lower.contains("attestation") ->
+                    "Voice authentication failed (App Check / HTTP 403). Check configuration and tap Retry."
+                lower.contains("unable to resolve host") || lower.contains("timeout") ||
+                    lower.contains("network") || lower.contains("socket") || lower.contains("connect") ->
+                    "Network error connecting to Live Voice. Verify your internet connection and tap Retry."
+                lower.contains("permission") || lower.contains("record_audio") || lower.contains("audiorecord") ->
+                    "Microphone audio session could not start. Check permissions and close other apps using the mic."
+                lower.contains("404") || lower.contains("not found") || lower.contains("model") ->
+                    "Live Voice service is temporarily unavailable ($raw). Tap Retry."
+                raw.isNotBlank() ->
+                    "Live Voice error: $raw"
+                else ->
+                    "Unable to connect to Live Voice. Tap Retry."
+            }
+        }
     }
 
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -177,7 +205,7 @@ class GeminiLiveClient(
                         isSpeakingActive.set(false)
                         speakingPulseJob?.cancel()
                         _amplitude.value = 0f
-                        if (sessionActive.get() && continuousMode && !_isGeminiLiveActive.value) {
+                        if (sessionActive.get() && continuousMode && !_isGeminiLiveActive.value && !useGeminiLiveApi) {
                             mainHandler.postDelayed({
                                 if (sessionActive.get() && !isSpeakingActive.get() && !_isGeminiLiveActive.value) {
                                     startListeningInternal()
@@ -218,6 +246,29 @@ class GeminiLiveClient(
         ) == PackageManager.PERMISSION_GRANTED
     }
 
+    fun isNetworkAvailable(): Boolean {
+        return try {
+            val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return true
+            val network = cm.activeNetwork ?: return false
+            val caps = cm.getNetworkCapabilities(network) ?: return false
+            caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+        } catch (_: Exception) {
+            true
+        }
+    }
+
+    fun clearError() {
+        _lastError.value = null
+        if (_state.value == LiveClientState.ERROR) {
+            _state.value = LiveClientState.DISCONNECTED
+        }
+    }
+
+    fun retryConnect() {
+        clearError()
+        connect(_activeVoice.value)
+    }
+
     fun updatePreferences(
         settings: UserSettings,
         memories: List<MemoryFact> = latestMemories
@@ -248,19 +299,33 @@ class GeminiLiveClient(
     fun connect(voiceName: String = _activeVoice.value) {
         val validation = VoiceConfig.validateVoice(voiceName)
         if (validation.isFailure) {
-            val msg = validation.exceptionOrNull()?.message ?: "Voice unavailable"
-            _lastError.value = msg
-            _state.value = LiveClientState.ERROR
-            scope.launch { _events.emit(LiveEvent.ErrorOccurred(msg)) }
+            val msg = validation.exceptionOrNull()?.message ?: "Configured voice '$voiceName' is unavailable."
+            failSession(msg)
             return
         }
 
         if (!hasMicPermission()) {
-            val msg = "Microphone permission is required for voice conversations."
-            _lastError.value = msg
-            _state.value = LiveClientState.ERROR
-            scope.launch { _events.emit(LiveEvent.ErrorOccurred(msg, isPermissionError = true)) }
+            failSession(
+                message = "Microphone permission is required for voice conversations.",
+                isPermissionError = true
+            )
             return
+        }
+
+        if (useGeminiLiveApi) {
+            // Prevent Gemini Live from starting before FirebaseApp + App Check initialization finishes
+            val initCheck = FirebaseInitManager.verifyReadyForAi(context)
+            if (initCheck.isFailure) {
+                val msg = initCheck.exceptionOrNull()?.message
+                    ?: "Firebase initialization has not completed yet. Tap Retry."
+                failSession(msg)
+                return
+            }
+
+            if (!isNetworkAvailable()) {
+                failSession("No internet connection. Connect to Wi-Fi or mobile data and tap Retry.")
+                return
+            }
         }
 
         val validVoice = validation.getOrThrow()
@@ -279,24 +344,51 @@ class GeminiLiveClient(
         }
     }
 
+    private fun failSession(message: String, isPermissionError: Boolean = false) {
+        sessionActive.set(false)
+        isListeningActive.set(false)
+        _isGeminiLiveActive.value = false
+        livePulseJob?.cancel()
+        _amplitude.value = 0f
+        _liveCaption.value = ""
+        _lastError.value = message
+        _state.value = LiveClientState.ERROR
+        scope.launch {
+            _events.emit(LiveEvent.ErrorOccurred(message, isPermissionError = isPermissionError))
+        }
+    }
+
     private fun connectGeminiLiveSession(voiceName: String) {
         liveConnectJob?.cancel()
         liveConnectJob = scope.launch(Dispatchers.IO) {
+            var goAwayReceived = false
             try {
                 _state.value = LiveClientState.CONNECTING
                 _liveCaption.value = if (currentAppLanguage == AppLanguage.BENGALI) {
-                    "লাইভ ভয়েস সংযোগ করা হচ্ছে..."
+                    "লাইভ ভয়েস সংযোগ করা হচ্ছে..."
                 } else {
                     "Connecting live voice..."
                 }
 
                 closeLiveSessionSync()
 
+                // Re-verify FirebaseApp & App Check before invoking Firebase.ai
+                FirebaseInitManager.verifyReadyForAi(context).getOrThrow()
+
+                val languageDirective = when (currentAppLanguage) {
+                    AppLanguage.BENGALI ->
+                        "Primary Language: Always converse naturally in fluent spoken Bengali (বাংলা), with accurate pronunciation."
+                    AppLanguage.ENGLISH ->
+                        "Primary Language: Converse clearly in natural spoken English."
+                    AppLanguage.AUTO ->
+                        "Bilingual Voice Rule: Support natural two-way voice conversations in both Bengali (বাংলা) and English (as well as Banglish). If the user speaks Bengali, always respond fluently in Bengali."
+                }
+
                 val sysPrompt = geminiBrain.buildSystemPrompt(
                     settings = latestSettings,
                     memories = latestMemories,
                     includePhoneToolTags = false
-                ) + "\nLive Voice Rules: Respond naturally in spoken conversation. If the speaker speaks Bengali (বাংলা) or Banglish, reply unmistakably in natural Bengali."
+                ) + "\nLive Voice Rules: Keep spoken answers natural, warm, concise, and conversational. $languageDirective"
 
                 val liveModel = Firebase.ai(backend = GenerativeBackend.googleAI()).liveModel(
                     modelName = GeminiBrain.LIVE_API_MODEL,
@@ -310,7 +402,10 @@ class GeminiLiveClient(
                     systemInstruction = content { text(sysPrompt) }
                 )
 
-                val session = liveModel.connect()
+                val session = withTimeout(LIVE_CONNECT_TIMEOUT_MS) {
+                    liveModel.connect()
+                }
+
                 if (!sessionActive.get() || !isActive) {
                     session.close()
                     return@launch
@@ -320,7 +415,11 @@ class GeminiLiveClient(
                 _isGeminiLiveActive.value = true
                 isListeningActive.set(true)
                 _state.value = LiveClientState.LISTENING
-                _liveCaption.value = ""
+                _liveCaption.value = if (currentAppLanguage == AppLanguage.BENGALI) {
+                    "শুনছি..."
+                } else {
+                    "Listening..."
+                }
                 startLiveOrbPulse()
 
                 val audioConfig = liveAudioConversationConfig {
@@ -331,7 +430,6 @@ class GeminiLiveClient(
                         val modelPiece = outputTranscript?.text.orEmpty()
 
                         if (userPiece.isNotBlank()) {
-                            // If model just finished speaking and user started a new turn, flush previous turn
                             if (liveAssistantBuffer.isNotEmpty() && liveUserBuffer.isNotEmpty()) {
                                 emitAndResetLiveTurn()
                             }
@@ -346,30 +444,53 @@ class GeminiLiveClient(
                         }
                     }
                     goAwayHandler = {
+                        goAwayReceived = true
                         Log.w(TAG, "Gemini Live session received GoAway notice")
                     }
                 }
 
                 session.startAudioConversation(audioConfig)
+
+                // Clean exit when live audio conversation ends
+                emitAndResetLiveTurn()
+                _isGeminiLiveActive.value = false
+                isListeningActive.set(false)
+                livePulseJob?.cancel()
+                closeLiveSessionSync()
+                _amplitude.value = 0f
+
+                if (goAwayReceived && sessionActive.get()) {
+                    sessionActive.set(false)
+                    val msg = "Live voice session ended by server. Tap Retry to reconnect."
+                    _lastError.value = msg
+                    _state.value = LiveClientState.ERROR
+                    _events.emit(LiveEvent.ErrorOccurred(msg))
+                } else {
+                    sessionActive.set(false)
+                    _liveCaption.value = ""
+                    _state.value = LiveClientState.DISCONNECTED
+                }
             } catch (e: CancellationException) {
+                _isGeminiLiveActive.value = false
+                isListeningActive.set(false)
+                livePulseJob?.cancel()
+                closeLiveSessionSync()
                 throw e
             } catch (e: Exception) {
                 Log.e(TAG, "Gemini Live API connection failed: ${e.message}", e)
                 _isGeminiLiveActive.value = false
+                isListeningActive.set(false)
                 livePulseJob?.cancel()
                 closeLiveSessionSync()
+                sessionActive.set(false)
+                _amplitude.value = 0f
+                _liveCaption.value = ""
 
-                // Surface real error if user is offline or App Check failed, or fall back cleanly if SpeechRecognizer is ready
-                val reason = e.localizedMessage ?: "Live voice connection failed."
-                if (SpeechRecognizer.isRecognitionAvailable(context) && sessionActive.get()) {
-                    _lastError.value = "Live API unavailable ($reason). Switched to standard voice."
-                    startListeningInternal()
-                } else {
-                    sessionActive.set(false)
-                    _lastError.value = reason
-                    _state.value = LiveClientState.ERROR
-                    _events.emit(LiveEvent.ErrorOccurred(reason))
-                }
+                // NEVER silently switch to standard voice when Live API fails.
+                val friendlyReason = mapLiveErrorMessage(e)
+                _lastError.value = friendlyReason
+                _state.value = LiveClientState.ERROR
+                _events.emit(LiveEvent.ErrorOccurred(friendlyReason))
             }
         }
     }
@@ -524,19 +645,14 @@ class GeminiLiveClient(
     }
 
     fun startAudioInput() {
-        if (sessionActive.get() && !isListeningActive.get() && !isSpeakingActive.get() && !_isGeminiLiveActive.value) {
+        if (sessionActive.get() && !isListeningActive.get() && !isSpeakingActive.get() && !_isGeminiLiveActive.value && !useGeminiLiveApi) {
             startListeningInternal()
         }
     }
 
     private fun startListeningInternal() {
         if (!hasMicPermission()) {
-            sessionActive.set(false)
-            _state.value = LiveClientState.ERROR
-            _lastError.value = "Microphone permission denied."
-            scope.launch {
-                _events.emit(LiveEvent.ErrorOccurred("Microphone permission denied.", isPermissionError = true))
-            }
+            failSession("Microphone permission denied.", isPermissionError = true)
             return
         }
 
@@ -614,18 +730,10 @@ class GeminiLiveClient(
                             }
                         }
                         SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> {
-                            sessionActive.set(false)
-                            val msg = "Microphone permission is required."
-                            _lastError.value = msg
-                            _state.value = LiveClientState.ERROR
-                            scope.launch { _events.emit(LiveEvent.ErrorOccurred(msg, isPermissionError = true)) }
+                            failSession("Microphone permission is required.", isPermissionError = true)
                         }
                         else -> {
-                            sessionActive.set(false)
-                            val msg = mapSpeechError(error)
-                            _lastError.value = msg
-                            _state.value = LiveClientState.ERROR
-                            scope.launch { _events.emit(LiveEvent.ErrorOccurred(msg)) }
+                            failSession(mapSpeechError(error))
                         }
                     }
                 }
@@ -681,8 +789,8 @@ class GeminiLiveClient(
             _state.value = LiveClientState.CONNECTING
             recognizer.startListening(intent)
         } catch (e: Exception) {
-            Log.e(TAG, "SpeechRecognizer start failed, switching to audio fallback", e)
-            startAudioRecordFallback()
+            Log.e(TAG, "SpeechRecognizer start failed", e)
+            failSession(e.localizedMessage ?: "Speech recognition failed to start.")
         }
     }
 
@@ -704,11 +812,9 @@ class GeminiLiveClient(
                     AudioFormat.ENCODING_PCM_16BIT,
                     minBuf * 2
                 )
-            } catch (se: SecurityException) {
+            } catch (_: SecurityException) {
                 withContext(Dispatchers.Main) {
-                    sessionActive.set(false)
-                    _state.value = LiveClientState.ERROR
-                    _events.emit(LiveEvent.ErrorOccurred("Microphone permission denied.", isPermissionError = true))
+                    failSession("Microphone permission denied.", isPermissionError = true)
                 }
                 return@launch
             }
@@ -716,10 +822,7 @@ class GeminiLiveClient(
             if (recorder.state != AudioRecord.STATE_INITIALIZED) {
                 recorder.release()
                 withContext(Dispatchers.Main) {
-                    sessionActive.set(false)
-                    _state.value = LiveClientState.ERROR
-                    _lastError.value = "Audio microphone hardware could not be initialized."
-                    _events.emit(LiveEvent.ErrorOccurred("Audio microphone hardware could not be initialized."))
+                    failSession("Audio microphone hardware could not be initialized.")
                 }
                 return@launch
             }
@@ -798,11 +901,9 @@ class GeminiLiveClient(
                     _liveCaption.value = ""
                 }
             } catch (e: Exception) {
-                sessionActive.set(false)
-                val msg = e.localizedMessage ?: "Audio transcription failed."
-                _lastError.value = msg
-                _state.value = LiveClientState.ERROR
-                _events.emit(LiveEvent.ErrorOccurred(msg))
+                withContext(Dispatchers.Main) {
+                    failSession(e.localizedMessage ?: "Audio transcription failed.")
+                }
             }
         }
     }
@@ -962,7 +1063,7 @@ class GeminiLiveClient(
         return raw
             .replace(Regex("```[\\s\\S]*?```"), " Here is the code snippet on screen. ")
             .replace(Regex("`([^`]+)`"), "$1")
-            .replace(Regex("[*_#>~]+"), " ")
+            .replace(Regex("[*_#>~|]+"), " ")
             .replace(Regex("\\s+"), " ")
             .trim()
     }

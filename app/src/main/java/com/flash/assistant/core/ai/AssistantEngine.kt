@@ -2,6 +2,8 @@ package com.flash.assistant.core.ai
 
 import android.content.Context
 import android.util.Log
+import com.flash.assistant.core.attachments.ChatAttachment
+import com.flash.assistant.core.firebase.FirebaseInitManager
 import com.flash.assistant.core.memory.ChatMessage
 import com.flash.assistant.core.memory.GroundingSource
 import com.flash.assistant.core.memory.MemoryRepository
@@ -53,7 +55,6 @@ class AssistantEngine(
     private var activeGenerationJob: Job? = null
 
     init {
-        // Keep GeminiLiveClient synced with DataStore settings and user memories
         scope.launch {
             memoryRepository.settings.collect { s ->
                 liveClient.updatePreferences(s, memoryRepository.memories.value)
@@ -65,7 +66,6 @@ class AssistantEngine(
             }
         }
 
-        // Handle transcripts and Live API turns from Voice Engine
         scope.launch {
             liveClient.events.collect { event ->
                 when (event) {
@@ -107,13 +107,25 @@ class AssistantEngine(
         _lastAssistantReply.value = assistantText
     }
 
+    fun clearError() {
+        _lastError.value = null
+        liveClient.clearError()
+    }
+
+    fun retryVoiceConnection() {
+        _lastError.value = null
+        FirebaseInitManager.ensureFirebaseInitialized(context)
+        liveClient.retryConnect()
+    }
+
     fun processUserInput(
         input: String,
+        attachments: List<ChatAttachment> = emptyList(),
         isVoiceInput: Boolean = false,
         forceWebSearch: Boolean = false
     ) {
         val trimmed = input.trim()
-        if (trimmed.isEmpty()) return
+        if (trimmed.isEmpty() && attachments.isEmpty()) return
 
         activeGenerationJob?.cancel()
         _lastError.value = null
@@ -127,19 +139,22 @@ class AssistantEngine(
                 conversationId = convId,
                 sender = MessageSender.USER,
                 text = trimmed,
-                isVoice = isVoiceInput
+                isVoice = isVoiceInput,
+                attachments = attachments
             )
             memoryRepository.addMessage(userMsg)
 
             try {
-                // 1. Check fast-path unambiguous phone command (unless explicitly forcing Web Search)
-                val directAction = if (!forceWebSearch) IntentParser.parse(trimmed) else null
+                // Only run direct phone command fast-path if there are no attachments & no forced web search
+                val directAction = if (!forceWebSearch && attachments.isEmpty() && trimmed.isNotEmpty()) {
+                    IntentParser.parse(trimmed)
+                } else null
+
                 if (directAction != null) {
                     handleDirectPhoneAction(directAction, convId, isVoiceInput, settings.autoSpeakChatReplies)
                     return@launch
                 }
 
-                // 2. Otherwise query Gemini AI Brain with full conversation history & Search Grounding
                 if (isVoiceInput) {
                     liveClient.setThinkingState()
                 }
@@ -148,7 +163,8 @@ class AssistantEngine(
                     convId = convId,
                     isVoiceInput = isVoiceInput,
                     excludeMessageId = userMsg.id,
-                    forceWebSearch = forceWebSearch
+                    forceWebSearch = forceWebSearch,
+                    attachments = attachments
                 )
             } catch (e: CancellationException) {
                 throw e
@@ -159,6 +175,53 @@ class AssistantEngine(
                 if (isVoiceInput) {
                     liveClient.setErrorState(errMsg)
                 }
+                memoryRepository.addMessage(
+                    ChatMessage(
+                        conversationId = convId,
+                        sender = MessageSender.FLASH,
+                        text = errMsg,
+                        isError = true
+                    )
+                )
+            } finally {
+                _streamingMessage.value = null
+                _isProcessing.value = false
+            }
+        }
+    }
+
+    fun editUserMessageAndRegenerate(
+        userMessage: ChatMessage,
+        newText: String,
+        forceWebSearch: Boolean = false
+    ) {
+        val cleaned = newText.trim()
+        if (cleaned.isEmpty() && userMessage.attachments.isEmpty()) return
+        val convId = userMessage.conversationId.ifBlank { return }
+
+        activeGenerationJob?.cancel()
+        _lastError.value = null
+
+        activeGenerationJob = scope.launch(Dispatchers.Main) {
+            _isProcessing.value = true
+            try {
+                memoryRepository.editMessageText(userMessage.id, convId, cleaned)
+                memoryRepository.deleteMessagesStrictlyAfter(convId, userMessage.timestamp)
+
+                streamGeminiResponse(
+                    prompt = cleaned,
+                    convId = convId,
+                    isVoiceInput = userMessage.isVoice,
+                    excludeMessageId = userMessage.id,
+                    forceWebSearch = forceWebSearch,
+                    attachments = userMessage.attachments
+                )
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e(TAG, "Edit & regenerate failed", e)
+                val errMsg = e.localizedMessage ?: "Failed to regenerate after editing."
+                _lastError.value = errMsg
                 memoryRepository.addMessage(
                     ChatMessage(
                         conversationId = convId,
@@ -207,7 +270,8 @@ class AssistantEngine(
                     convId = convId,
                     isVoiceInput = assistantMessage.isVoice,
                     excludeMessageId = precedingUser.id,
-                    forceWebSearch = forceWebSearch || assistantMessage.groundingSources.isNotEmpty()
+                    forceWebSearch = forceWebSearch || assistantMessage.groundingSources.isNotEmpty(),
+                    attachments = precedingUser.attachments
                 )
             } catch (e: CancellationException) {
                 throw e
@@ -242,7 +306,8 @@ class AssistantEngine(
         convId: String,
         isVoiceInput: Boolean,
         excludeMessageId: String,
-        forceWebSearch: Boolean = false
+        forceWebSearch: Boolean = false,
+        attachments: List<ChatAttachment> = emptyList()
     ) {
         val settings = memoryRepository.settings.value
         val recentHistory = memoryRepository
@@ -253,21 +318,22 @@ class AssistantEngine(
         val tempMsgId = UUID.randomUUID().toString()
         var latestText = ""
         var latestSources: List<GroundingSource> = emptyList()
-        var latestSearchEntryHtml: String? = null
+        var latestSearchEntryPointHtml: String? = null
 
         geminiBrain.streamResponse(
             userPrompt = prompt,
             historyMessages = recentHistory,
             settings = settings,
             memories = memories,
-            forceWebSearch = forceWebSearch
+            forceWebSearch = forceWebSearch,
+            attachments = attachments
         ).collect { chunk ->
             latestText = chunk.text
             if (chunk.groundingSources.isNotEmpty()) {
                 latestSources = chunk.groundingSources
             }
             if (!chunk.searchEntryPointHtml.isNullOrBlank()) {
-                latestSearchEntryHtml = chunk.searchEntryPointHtml
+                latestSearchEntryPointHtml = chunk.searchEntryPointHtml
             }
             val displayPreview = chunk.text.replace(TOOL_TAG_REGEX, "").trim()
             _streamingMessage.value = ChatMessage(
@@ -277,7 +343,7 @@ class AssistantEngine(
                 text = displayPreview.ifBlank { "..." },
                 isVoice = isVoiceInput,
                 groundingSources = latestSources,
-                searchEntryPointHtml = latestSearchEntryHtml
+                searchEntryPointHtml = latestSearchEntryPointHtml
             )
         }
 
@@ -313,7 +379,7 @@ class AssistantEngine(
             isPhoneAction = actionBadge != null,
             isVoice = isVoiceInput,
             groundingSources = latestSources,
-            searchEntryPointHtml = latestSearchEntryHtml
+            searchEntryPointHtml = latestSearchEntryPointHtml
         )
         memoryRepository.addMessage(finalMsg)
         _lastAssistantReply.value = finalText
@@ -323,15 +389,16 @@ class AssistantEngine(
         }
 
         scope.launch(Dispatchers.IO) {
-            if (settings.autoGenerateTitles && recentHistory.isEmpty()) {
+            val titleSource = prompt.ifBlank { attachments.firstOrNull()?.name.orEmpty() }
+            if (settings.autoGenerateTitles && recentHistory.isEmpty() && titleSource.isNotBlank()) {
                 val conv = memoryRepository.conversations.value.find { it.id == convId }
                 if (conv == null || conv.title == "New Chat") {
-                    geminiBrain.generateTitle(prompt, finalText)?.let { title ->
+                    geminiBrain.generateTitle(titleSource, finalText)?.let { title ->
                         memoryRepository.renameConversation(convId, title)
                     }
                 }
             }
-            if (settings.memoryEnabled && settings.autoExtractMemory) {
+            if (settings.memoryEnabled && settings.autoExtractMemory && prompt.isNotBlank()) {
                 geminiBrain.extractMemoryCandidate(prompt)?.let { (category, fact) ->
                     memoryRepository.addMemory(category, fact)
                 }

@@ -2,6 +2,7 @@ package com.flash.assistant.core.memory
 
 import android.content.Context
 import androidx.compose.runtime.Immutable
+import com.flash.assistant.core.attachments.ChatAttachment
 import com.flash.assistant.core.data.AppLanguage
 import com.flash.assistant.core.data.ChatTaskMode
 import com.flash.assistant.core.data.ConversationEntity
@@ -19,6 +20,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.stateIn
@@ -53,7 +55,8 @@ data class ChatMessage(
     val isPhoneAction: Boolean = false,
     val isVoice: Boolean = false,
     val groundingSources: List<GroundingSource> = emptyList(),
-    val searchEntryPointHtml: String? = null
+    val searchEntryPointHtml: String? = null,
+    val attachments: List<ChatAttachment> = emptyList()
 )
 
 @Immutable
@@ -63,6 +66,12 @@ data class MemoryFact(
     val content: String,
     val timestamp: Long = System.currentTimeMillis()
 )
+
+object ConversationFolders {
+    const val FILTER_ALL = "All"
+    const val FILTER_PINNED = "Pinned"
+    val PRESET_FOLDERS = listOf("General", "Work", "Coding", "Study", "Personal")
+}
 
 class MemoryRepository(
     context: Context,
@@ -83,13 +92,39 @@ class MemoryRepository(
     private val _searchQuery = MutableStateFlow("")
     val searchQuery: StateFlow<String> = _searchQuery.asStateFlow()
 
+    private val _selectedFolder = MutableStateFlow(ConversationFolders.FILTER_ALL)
+    val selectedFolder: StateFlow<String> = _selectedFolder.asStateFlow()
+
     @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
-    val conversations: StateFlow<List<ConversationEntity>> = _searchQuery
+    private val allQueriedConversations: Flow<List<ConversationEntity>> = _searchQuery
         .flatMapLatest { q ->
             if (q.isBlank()) conversationDao.observeConversations()
             else conversationDao.searchConversations(q.trim())
         }
-        .stateIn(scope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val conversations: StateFlow<List<ConversationEntity>> = combine(
+        allQueriedConversations,
+        _selectedFolder
+    ) { list, folder ->
+        when (folder) {
+            ConversationFolders.FILTER_ALL -> list
+            ConversationFolders.FILTER_PINNED -> list.filter { it.isPinned }
+            else -> list.filter { it.folder.equals(folder, ignoreCase = true) }
+        }
+    }.stateIn(scope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val availableFolders: StateFlow<List<String>> = conversationDao.observeConversations()
+        .let { flow ->
+            kotlinx.coroutines.flow.flow {
+                flow.collect { list ->
+                    val merged = linkedSetOf<String>()
+                    merged.addAll(ConversationFolders.PRESET_FOLDERS)
+                    list.map { it.folder.ifBlank { "General" } }.forEach { merged.add(it) }
+                    emit(merged.toList())
+                }
+            }
+        }
+        .stateIn(scope, SharingStarted.WhileSubscribed(5000), ConversationFolders.PRESET_FOLDERS)
 
     private val _activeConversationId = MutableStateFlow<String?>(null)
     val activeConversationId: StateFlow<String?> = _activeConversationId.asStateFlow()
@@ -135,21 +170,44 @@ class MemoryRepository(
         _searchQuery.value = query
     }
 
+    fun selectFolderFilter(folder: String) {
+        _selectedFolder.value = folder
+    }
+
     suspend fun ensureActiveConversation(): String = withContext(Dispatchers.IO) {
         val current = _activeConversationId.value
         if (current != null && conversationDao.getById(current) != null) {
             return@withContext current
         }
         val id = UUID.randomUUID().toString()
-        conversationDao.upsert(ConversationEntity(id = id, title = "New Chat"))
+        val initialFolder = _selectedFolder.value
+            .takeIf { it != ConversationFolders.FILTER_ALL && it != ConversationFolders.FILTER_PINNED }
+            ?: "General"
+        conversationDao.upsert(ConversationEntity(id = id, title = "New Chat", folder = initialFolder))
         _activeConversationId.value = id
         id
     }
 
-    suspend fun createNewConversation(title: String = "New Chat"): String = withContext(Dispatchers.IO) {
+    suspend fun createNewConversation(
+        title: String = "New Chat",
+        folder: String? = null
+    ): String = withContext(Dispatchers.IO) {
         val id = UUID.randomUUID().toString()
         val now = System.currentTimeMillis()
-        conversationDao.upsert(ConversationEntity(id = id, title = title, createdAt = now, updatedAt = now))
+        val resolvedFolder = folder?.takeIf { it.isNotBlank() }
+            ?: _selectedFolder.value.takeIf {
+                it != ConversationFolders.FILTER_ALL && it != ConversationFolders.FILTER_PINNED
+            }
+            ?: "General"
+        conversationDao.upsert(
+            ConversationEntity(
+                id = id,
+                title = title,
+                createdAt = now,
+                updatedAt = now,
+                folder = resolvedFolder
+            )
+        )
         _activeConversationId.value = id
         id
     }
@@ -162,6 +220,15 @@ class MemoryRepository(
         if (newTitle.isNotBlank()) {
             conversationDao.rename(conversationId, newTitle.trim(), System.currentTimeMillis())
         }
+    }
+
+    suspend fun moveConversationToFolder(conversationId: String, folder: String) = withContext(Dispatchers.IO) {
+        val clean = folder.trim().ifBlank { "General" }.take(28)
+        conversationDao.updateFolder(conversationId, clean, System.currentTimeMillis())
+    }
+
+    suspend fun togglePinConversation(conversationId: String, currentlyPinned: Boolean) = withContext(Dispatchers.IO) {
+        conversationDao.updatePinned(conversationId, !currentlyPinned, System.currentTimeMillis())
     }
 
     suspend fun deleteConversation(conversationId: String) = withContext(Dispatchers.IO) {
@@ -197,8 +264,19 @@ class MemoryRepository(
         }
     }
 
+    suspend fun editMessageText(messageId: String, conversationId: String, newText: String) = withContext(Dispatchers.IO) {
+        messageDao.updateText(messageId, newText.trim())
+        if (conversationId.isNotBlank()) {
+            conversationDao.touch(conversationId, System.currentTimeMillis())
+        }
+    }
+
     suspend fun deleteMessageAndAfter(conversationId: String, fromTimestamp: Long) = withContext(Dispatchers.IO) {
         messageDao.deleteFromTimestamp(conversationId, fromTimestamp)
+    }
+
+    suspend fun deleteMessagesStrictlyAfter(conversationId: String, afterTimestamp: Long) = withContext(Dispatchers.IO) {
+        messageDao.deleteStrictlyAfterTimestamp(conversationId, afterTimestamp)
     }
 
     suspend fun deleteMessageById(id: String) = withContext(Dispatchers.IO) {
@@ -241,6 +319,8 @@ class MemoryRepository(
             val convObj = JSONObject().apply {
                 put("id", conv.id)
                 put("title", conv.title)
+                put("folder", conv.folder)
+                put("isPinned", conv.isPinned)
                 put("createdAt", conv.createdAt)
                 put("updatedAt", conv.updatedAt)
             }
@@ -262,7 +342,6 @@ class MemoryRepository(
         root.toString(2)
     }
 
-    // Convenience setting updaters
     fun updatePersonality(personality: Personality) {
         scope.launch { settingsStore.updatePersonality(personality) }
     }
@@ -309,6 +388,7 @@ class MemoryRepository(
                 }
             }.toString()
         }
+        val attJson = serializeAttachments(attachments)
         return MessageEntity(
             id = id,
             conversationId = convId,
@@ -319,13 +399,15 @@ class MemoryRepository(
             actionBadge = actionResult,
             isVoice = isVoice,
             groundingSourcesJson = sourcesJson,
-            searchEntryPointHtml = searchEntryPointHtml
+            searchEntryPointHtml = searchEntryPointHtml,
+            attachmentsJson = attJson
         )
     }
 
     private fun MessageEntity.toChatMessage(): ChatMessage {
         val senderEnum = runCatching { MessageSender.valueOf(sender) }.getOrDefault(MessageSender.FLASH)
         val sources = parseSourcesJson(groundingSourcesJson)
+        val parsedAttachments = parseAttachmentsJson(attachmentsJson)
         return ChatMessage(
             id = id,
             conversationId = conversationId,
@@ -337,8 +419,44 @@ class MemoryRepository(
             isPhoneAction = !actionBadge.isNullOrBlank(),
             isVoice = isVoice,
             groundingSources = sources,
-            searchEntryPointHtml = searchEntryPointHtml
+            searchEntryPointHtml = searchEntryPointHtml,
+            attachments = parsedAttachments
         )
+    }
+
+    private fun serializeAttachments(list: List<ChatAttachment>): String? {
+        if (list.isEmpty()) return null
+        return JSONArray().apply {
+            list.forEach { att ->
+                put(JSONObject().apply {
+                    put("id", att.id)
+                    put("name", att.name)
+                    put("mimeType", att.mimeType)
+                    put("localPath", att.localPath)
+                    put("isImage", att.isImage)
+                    put("sizeBytes", att.sizeBytes)
+                })
+            }
+        }.toString()
+    }
+
+    private fun parseAttachmentsJson(raw: String?): List<ChatAttachment> {
+        if (raw.isNullOrBlank()) return emptyList()
+        return runCatching {
+            val arr = JSONArray(raw)
+            (0 until arr.length()).mapNotNull { idx ->
+                val obj = arr.optJSONObject(idx) ?: return@mapNotNull null
+                val path = obj.optString("localPath")
+                if (path.isBlank()) null else ChatAttachment(
+                    id = obj.optString("id").ifBlank { UUID.randomUUID().toString() },
+                    name = obj.optString("name").ifBlank { "attachment" },
+                    mimeType = obj.optString("mimeType").ifBlank { "application/octet-stream" },
+                    localPath = path,
+                    isImage = obj.optBoolean("isImage", false),
+                    sizeBytes = obj.optLong("sizeBytes", 0L)
+                )
+            }
+        }.getOrDefault(emptyList())
     }
 
     private fun parseSourcesJson(raw: String?): List<GroundingSource> {

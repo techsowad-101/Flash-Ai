@@ -9,7 +9,7 @@ import kotlinx.coroutines.flow.Flow
 
 @Dao
 interface ConversationDao {
-    @Query("SELECT * FROM conversations ORDER BY updatedAt DESC")
+    @Query("SELECT * FROM conversations ORDER BY isPinned DESC, updatedAt DESC")
     fun observeConversations(): Flow<List<ConversationEntity>>
 
     @Query("""
@@ -17,14 +17,15 @@ interface ConversationDao {
         LEFT JOIN messages m ON c.id = m.conversationId
         WHERE c.title LIKE '%' || :query || '%'
            OR m.text LIKE '%' || :query || '%'
-        ORDER BY c.updatedAt DESC
+           OR c.folder LIKE '%' || :query || '%'
+        ORDER BY c.isPinned DESC, c.updatedAt DESC
     """)
     fun searchConversations(query: String): Flow<List<ConversationEntity>>
 
     @Query("SELECT * FROM conversations WHERE id = :id LIMIT 1")
     suspend fun getById(id: String): ConversationEntity?
 
-    @Query("SELECT * FROM conversations ORDER BY updatedAt DESC")
+    @Query("SELECT * FROM conversations ORDER BY isPinned DESC, updatedAt DESC")
     suspend fun getAllOnce(): List<ConversationEntity>
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
@@ -32,6 +33,12 @@ interface ConversationDao {
 
     @Query("UPDATE conversations SET title = :title, updatedAt = :updatedAt WHERE id = :id")
     suspend fun rename(id: String, title: String, updatedAt: Long = System.currentTimeMillis())
+
+    @Query("UPDATE conversations SET folder = :folder, updatedAt = :updatedAt WHERE id = :id")
+    suspend fun updateFolder(id: String, folder: String, updatedAt: Long = System.currentTimeMillis())
+
+    @Query("UPDATE conversations SET isPinned = :pinned, updatedAt = :updatedAt WHERE id = :id")
+    suspend fun updatePinned(id: String, pinned: Boolean, updatedAt: Long = System.currentTimeMillis())
 
     @Query("UPDATE conversations SET updatedAt = :updatedAt WHERE id = :id")
     suspend fun touch(id: String, updatedAt: Long = System.currentTimeMillis())
@@ -63,11 +70,17 @@ interface MessageDao {
     @Update
     suspend fun update(message: MessageEntity)
 
+    @Query("UPDATE messages SET text = :newText WHERE id = :id")
+    suspend fun updateText(id: String, newText: String)
+
     @Query("DELETE FROM messages WHERE id = :id")
     suspend fun deleteById(id: String)
 
     @Query("DELETE FROM messages WHERE conversationId = :conversationId AND timestamp >= :fromTimestamp")
     suspend fun deleteFromTimestamp(conversationId: String, fromTimestamp: Long)
+
+    @Query("DELETE FROM messages WHERE conversationId = :conversationId AND timestamp > :afterTimestamp")
+    suspend fun deleteStrictlyAfterTimestamp(conversationId: String, afterTimestamp: Long)
 
     @Query("DELETE FROM messages WHERE conversationId = :conversationId")
     suspend fun deleteByConversation(conversationId: String)

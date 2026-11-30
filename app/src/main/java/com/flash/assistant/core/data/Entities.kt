@@ -10,7 +10,9 @@ data class ConversationEntity(
     @PrimaryKey val id: String,
     val title: String,
     val createdAt: Long = System.currentTimeMillis(),
-    val updatedAt: Long = System.currentTimeMillis()
+    val updatedAt: Long = System.currentTimeMillis(),
+    val folder: String = "General",
+    val isPinned: Boolean = false
 )
 
 @Entity(
@@ -35,7 +37,8 @@ data class MessageEntity(
     val actionBadge: String? = null,
     val isVoice: Boolean = false,
     val groundingSourcesJson: String? = null,
-    val searchEntryPointHtml: String? = null
+    val searchEntryPointHtml: String? = null,
+    val attachmentsJson: String? = null
 )
 
 @Entity(tableName = "memories")

@@ -3,6 +3,7 @@ package com.flash.assistant
 import android.app.Application
 import com.flash.assistant.core.ai.AssistantEngine
 import com.flash.assistant.core.ai.GeminiBrain
+import com.flash.assistant.core.firebase.FirebaseInitManager
 import com.flash.assistant.core.license.LicenseManager
 import com.flash.assistant.core.memory.MemoryRepository
 import com.flash.assistant.core.phone.PhoneController
@@ -30,7 +31,11 @@ class FlashApplication : Application() {
 
     override fun onCreate() {
         super.onCreate()
-        geminiBrain = GeminiBrain()
+        // Guarantee FirebaseApp is initialized before any service or engine accesses Firebase.
+        // Note: App Check configuration stays strictly in MainActivity.onCreate() with launch Intent.
+        FirebaseInitManager.ensureFirebaseInitialized(this)
+
+        geminiBrain = GeminiBrain(this)
         phoneController = PhoneController(this)
         memoryRepository = MemoryRepository(this, appScope)
         liveClient = GeminiLiveClient(this, appScope, geminiBrain, phoneController)

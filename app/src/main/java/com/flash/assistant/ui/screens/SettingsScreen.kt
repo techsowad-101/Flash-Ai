@@ -78,6 +78,7 @@ import com.flash.assistant.core.ai.AssistantEngine
 import com.flash.assistant.core.ai.DiagnosticsResult
 import com.flash.assistant.core.data.AppLanguage
 import com.flash.assistant.core.data.ResponseStyle
+import com.flash.assistant.core.firebase.FirebaseInitManager
 import com.flash.assistant.core.license.LicenseManager
 import com.flash.assistant.core.personality.Personality
 import com.flash.assistant.core.phone.PhoneAction
@@ -108,6 +109,7 @@ fun SettingsScreen(
     val memCount by engine.memoryRepository.memoryCount.collectAsStateWithLifecycle(initialValue = 0)
     val isAccessActive by FlashAccessibilityService.isServiceActive.collectAsStateWithLifecycle()
     val isFlashlightOn by engine.phoneController.isFlashlightOn.collectAsStateWithLifecycle()
+    val firebaseStatus by FirebaseInitManager.status.collectAsStateWithLifecycle()
 
     var expandedSection by remember { mutableStateOf<String?>("voice") }
 
@@ -906,7 +908,17 @@ fun SettingsScreen(
                     isDark = settings.isDarkTheme,
                     onToggle = { expandedSection = if (expandedSection == "status") null else "status" }
                 ) {
-                    StatusLine("Speech Recognition", if (engine.liveClient.isSpeechRecognitionAvailable()) "Native Recognizer Ready" else "Gemini Audio Fallback Active", true)
+                    StatusLine(
+                        "FirebaseApp",
+                        if (firebaseStatus.isFirebaseInitialized) "Initialized" else "Not Initialized",
+                        firebaseStatus.isFirebaseInitialized
+                    )
+                    StatusLine(
+                        "App Check",
+                        if (firebaseStatus.isAppCheckConfigured) "Configured" else (firebaseStatus.errorMessage ?: "Pending"),
+                        firebaseStatus.isAppCheckConfigured
+                    )
+                    StatusLine("Speech Recognition", if (engine.liveClient.isSpeechRecognitionAvailable()) "Native Recognizer Ready" else "Classic Audio Ready", true)
                     StatusLine("Text-to-Speech Engine", if (engine.liveClient.isTtsAvailable()) "Ready (${settings.voiceName})" else "Initializing...", engine.liveClient.isTtsAvailable())
                     StatusLine("Accessibility Service", if (isAccessActive) "Connected" else "Not Enabled", isAccessActive)
                     StatusLine(

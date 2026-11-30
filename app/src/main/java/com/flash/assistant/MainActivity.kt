@@ -1,6 +1,7 @@
 package com.flash.assistant
 
 import android.Manifest
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Bundle
 import androidx.activity.ComponentActivity
@@ -12,11 +13,16 @@ import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.isImeVisible
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBars
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ChatBubble
 import androidx.compose.material.icons.filled.GraphicEq
@@ -58,7 +64,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        // Initialize Firebase & App Check immediately in MainActivity.onCreate() before any Firebase calls
+        // Initialize Firebase & App Check immediately in MainActivity.onCreate() before any UI or Firebase calls
         configureAppCheck(this, intent)
 
         enableEdgeToEdge(
@@ -95,7 +101,6 @@ class MainActivity : ComponentActivity() {
                     isDarkTheme = settings.isDarkTheme
                 )
 
-                // Global confirmation dialog for sensitive phone actions (calls, SMS, WhatsApp)
                 pendingConfirmation?.let { pending ->
                     ConfirmationDialog(
                         pending = pending,
@@ -106,8 +111,15 @@ class MainActivity : ComponentActivity() {
             }
         }
     }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        configureAppCheck(this, intent)
+    }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun MainAppScaffold(
     app: FlashApplication,
@@ -115,15 +127,15 @@ fun MainAppScaffold(
 ) {
     val context = LocalContext.current
     var selectedScreenIndex by rememberSaveable { mutableIntStateOf(0) }
+    val isImeVisible = WindowInsets.isImeVisible
 
     BackHandler(enabled = selectedScreenIndex != 0) {
         selectedScreenIndex = 0
     }
 
-    // Request microphone permission cleanly on first launch without blocking UI or stuck sessions
     val recordAudioPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission(),
-        onResult = { /* Granted state handled dynamically on mic tap in HomeScreen & ChatScreen */ }
+        onResult = { /* Handled on mic tap */ }
     )
 
     LaunchedEffect(Unit) {
@@ -151,77 +163,81 @@ fun MainAppScaffold(
     Scaffold(
         modifier = Modifier.fillMaxSize(),
         containerColor = MaterialTheme.colorScheme.background,
+        contentWindowInsets = WindowInsets.statusBars,
         bottomBar = {
-            Column {
-                HorizontalDivider(thickness = 0.8.dp, color = navBorderColor)
-                NavigationBar(
-                    containerColor = navContainerColor,
-                    tonalElevation = 0.dp,
-                    windowInsets = WindowInsets.navigationBars,
-                    modifier = Modifier.testTag("main_bottom_nav")
-                ) {
-                    NavigationBarItem(
-                        selected = selectedScreenIndex == 0,
-                        onClick = { selectedScreenIndex = 0 },
-                        icon = {
-                            Icon(
-                                imageVector = Icons.Default.GraphicEq,
-                                contentDescription = "Assistant",
-                                modifier = Modifier.size(22.dp)
-                            )
-                        },
-                        label = {
-                            Text(
-                                text = "Flash",
-                                fontSize = 11.sp,
-                                fontWeight = if (selectedScreenIndex == 0) FontWeight.SemiBold else FontWeight.Normal
-                            )
-                        },
-                        colors = itemColors,
-                        modifier = Modifier.testTag("nav_item_home")
-                    )
+            // Hide bottom navigation whenever soft keyboard is open so it never covers or crowds the input box
+            if (!isImeVisible) {
+                Column {
+                    HorizontalDivider(thickness = 0.8.dp, color = navBorderColor)
+                    NavigationBar(
+                        containerColor = navContainerColor,
+                        tonalElevation = 0.dp,
+                        windowInsets = WindowInsets.navigationBars,
+                        modifier = Modifier.testTag("main_bottom_nav")
+                    ) {
+                        NavigationBarItem(
+                            selected = selectedScreenIndex == 0,
+                            onClick = { selectedScreenIndex = 0 },
+                            icon = {
+                                Icon(
+                                    imageVector = Icons.Default.GraphicEq,
+                                    contentDescription = "Assistant",
+                                    modifier = Modifier.size(22.dp)
+                                )
+                            },
+                            label = {
+                                Text(
+                                    text = "Flash",
+                                    fontSize = 11.sp,
+                                    fontWeight = if (selectedScreenIndex == 0) FontWeight.SemiBold else FontWeight.Normal
+                                )
+                            },
+                            colors = itemColors,
+                            modifier = Modifier.testTag("nav_item_home")
+                        )
 
-                    NavigationBarItem(
-                        selected = selectedScreenIndex == 1,
-                        onClick = { selectedScreenIndex = 1 },
-                        icon = {
-                            Icon(
-                                imageVector = Icons.Default.ChatBubble,
-                                contentDescription = "Chat",
-                                modifier = Modifier.size(21.dp)
-                            )
-                        },
-                        label = {
-                            Text(
-                                text = "Chat",
-                                fontSize = 11.sp,
-                                fontWeight = if (selectedScreenIndex == 1) FontWeight.SemiBold else FontWeight.Normal
-                            )
-                        },
-                        colors = itemColors,
-                        modifier = Modifier.testTag("nav_item_chat")
-                    )
+                        NavigationBarItem(
+                            selected = selectedScreenIndex == 1,
+                            onClick = { selectedScreenIndex = 1 },
+                            icon = {
+                                Icon(
+                                    imageVector = Icons.Default.ChatBubble,
+                                    contentDescription = "Chat",
+                                    modifier = Modifier.size(21.dp)
+                                )
+                            },
+                            label = {
+                                Text(
+                                    text = "Chat",
+                                    fontSize = 11.sp,
+                                    fontWeight = if (selectedScreenIndex == 1) FontWeight.SemiBold else FontWeight.Normal
+                                )
+                            },
+                            colors = itemColors,
+                            modifier = Modifier.testTag("nav_item_chat")
+                        )
 
-                    NavigationBarItem(
-                        selected = selectedScreenIndex == 2,
-                        onClick = { selectedScreenIndex = 2 },
-                        icon = {
-                            Icon(
-                                imageVector = Icons.Default.Settings,
-                                contentDescription = "Settings",
-                                modifier = Modifier.size(21.dp)
-                            )
-                        },
-                        label = {
-                            Text(
-                                text = "Settings",
-                                fontSize = 11.sp,
-                                fontWeight = if (selectedScreenIndex == 2) FontWeight.SemiBold else FontWeight.Normal
-                            )
-                        },
-                        colors = itemColors,
-                        modifier = Modifier.testTag("nav_item_settings")
-                    )
+                        NavigationBarItem(
+                            selected = selectedScreenIndex == 2,
+                            onClick = { selectedScreenIndex = 2 },
+                            icon = {
+                                Icon(
+                                    imageVector = Icons.Default.Settings,
+                                    contentDescription = "Settings",
+                                    modifier = Modifier.size(21.dp)
+                                )
+                            },
+                            label = {
+                                Text(
+                                    text = "Settings",
+                                    fontSize = 11.sp,
+                                    fontWeight = if (selectedScreenIndex == 2) FontWeight.SemiBold else FontWeight.Normal
+                                )
+                            },
+                            colors = itemColors,
+                            modifier = Modifier.testTag("nav_item_settings")
+                        )
+                    }
                 }
             }
         }
@@ -230,6 +246,8 @@ fun MainAppScaffold(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(innerPadding)
+                .consumeWindowInsets(innerPadding)
+                .imePadding()
         ) {
             when (selectedScreenIndex) {
                 0 -> HomeScreen(
